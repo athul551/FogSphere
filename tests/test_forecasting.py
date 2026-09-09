@@ -45,11 +45,12 @@ class ForecastingTests(unittest.TestCase):
         self.assertFalse(any(column.startswith("fog_") for column in predictor_columns()))
 
     def test_risk_bands(self):
+        self.assertEqual(risk_level(0.00), "VERY LOW")
         self.assertEqual(risk_level(0.10), "LOW")
-        self.assertEqual(risk_level(0.20), "MODERATE")
-        self.assertEqual(risk_level(0.40), "HIGH")
-        self.assertEqual(risk_level(0.60), "VERY HIGH")
-        self.assertEqual(risk_level(0.80), "EXTREME")
+        self.assertEqual(risk_level(0.30), "MODERATE")
+        self.assertEqual(risk_level(0.50), "HIGH")
+        self.assertEqual(risk_level(0.70), "CRITICAL")
+        self.assertEqual(risk_level(1.0), "CRITICAL")
 
 
 if __name__ == "__main__":

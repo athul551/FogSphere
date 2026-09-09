@@ -69,6 +69,35 @@ streamlit run dashboard/app.py
 
 The current experimental Random Forest workflow excludes visibility from model features because visibility can directly reveal fog and cause target leakage. `training/train.py` is currently a placeholder.
 
+## Deploy to Snowflake
+
+The dashboard can run as a Streamlit in Snowflake app. The deployment bundle needs
+these paths at the root of a Snowflake stage:
+
+```text
+environment.yml
+dashboard/app.py
+data/processed/weather_dataset.csv
+model/fog_forecast.joblib
+prediction/
+training/
+```
+
+1. Run `snowflake/setup.sql` with an account administrator, replacing
+    `<your_role>` with the role that will own the application.
+2. Upload the paths above to `FOG_DB.APP.FOG_APP_STAGE`, preserving their folder
+    structure. Do not upload `.venv`, raw downloads, or `__pycache__` folders.
+3. Open `FOG_DB.APP.FOG_DASHBOARD` in Snowsight.
+
+The setup grants external access to `wttr.in`, which is required because the
+dashboard retrieves live weather conditions at runtime. If outbound access is
+not allowed in your account, replace that live-weather source with data loaded
+into Snowflake before publishing the app.
+
+The checked-in `environment.yml` pins Python 3.11 and declares the packages used
+by the dashboard. Keep its scikit-learn version compatible with the environment
+that produced `model/fog_forecast.joblib`.
+
 ## Data Pipeline
 
 1. Download raw GHCNh station files into `data/raw/`.

@@ -1,7 +1,9 @@
 """FOG INTELLIGENCE — terminal-style Streamlit dashboard.
 
 Renders the fog-risk dashboard using live weather conditions, station-history
-features, and the saved model bundle.
+features, and the saved model bundle. Live-weather handling and risk bands
+come from the shared ``prediction`` package so this dashboard and the FastAPI
+service stay consistent.
 """
 
 from pathlib import Path
@@ -19,12 +21,20 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
+from prediction.features import (
+    LiveConditions,
+    build_live_prediction_row,
+    compass,
+    compute_dew_point,
+    summarize_conditions,
+)
 from prediction.predict import predict_fog
+from prediction.risk import RISK_DISCLAIMER, age_text, data_freshness, risk_advisory, risk_color, risk_level
 from training.feature_engineering import build_forecast_dataset
 from training.preprocess import load_observations
 
-DATA_PATH = Path("data/processed/weather_dataset.csv")
-MODEL_PATH = Path("model/fog_forecast.joblib")
+DATA_PATH = PROJECT_ROOT / "data" / "processed" / "weather_dataset.csv"
+MODEL_PATH = PROJECT_ROOT / "model" / "fog_forecast.joblib"
 LIVE_WEATHER_URL = "https://wttr.in"
 
 # --------------------------------------------------------------------------
@@ -114,11 +124,11 @@ html, body, .stApp, [class*="st-"], [data-testid="stSidebar"] * {
   font-weight: 700;
   letter-spacing: 1px;
 }
-.chip.LOW { color: #4ade80; background: rgba(74, 222, 128, 0.12); }
+.chip.VERYLOW { color: #4ade80; background: rgba(74, 222, 128, 0.12); }
+.chip.LOW { color: #a3e635; background: rgba(163, 230, 53, 0.12); }
 .chip.MODERATE { color: #fbbf24; background: rgba(251, 191, 36, 0.12); }
-.chip.HIGH { color: #f87171; background: rgba(248, 113, 113, 0.12); }
-.chip.VERYHIGH { color: #fb923c; background: rgba(251, 146, 60, 0.12); }
-.chip.EXTREME { color: #ef4444; background: rgba(239, 68, 68, 0.16); }
+.chip.HIGH { color: #fb923c; background: rgba(251, 146, 60, 0.12); }
+.chip.CRITICAL { color: #ef4444; background: rgba(239, 68, 68, 0.16); }
 
 .gauge { padding: 6px 4px 0; }
 .gauge-labels { display: flex; justify-content: space-between; font-size: 11px; letter-spacing: 2px; color: var(--tdim); }
@@ -149,6 +159,8 @@ html, body, .stApp, [class*="st-"], [data-testid="stSidebar"] * {
   background: #0c120f;
 }
 .sim-result .val { font-size: 26px; font-weight: 700; color: var(--taccent); }
+.advisory { font-size: 13px; color: var(--ttext); }
+.advisory .warn { color: var(--tamber); }
 """
 
 
@@ -177,8 +189,8 @@ def chart_panel(title: str, fig: go.Figure, icon: str = "", note: str = "") -> N
 
 def chip(level: str) -> str:
     key = str(level).replace(" ", "").upper()
-    if key not in {"LOW", "MODERATE", "HIGH", "VERYHIGH", "EXTREME"}:
-        key = "LOW"
+    if key not in {"VERYLOW", "LOW", "MODERATE", "HIGH", "CRITICAL"}:
+        key = "VERYLOW"
     return f'<span class="chip {key}">{level}</span>'
 
 
@@ -287,35 +299,35 @@ def load_live_weather(latitude: float, longitude: float) -> dict:
     }
 
 
-def build_live_prediction_row(
-    station_data: pd.DataFrame, live_weather: dict
-) -> tuple[pd.DataFrame, pd.Timestamp]:
-    """Apply live conditions to the latest row while retaining station lags."""
-    row = station_data.sort_values("DATE").iloc[[-1]].copy()
-    forecast_time = pd.Timestamp(live_weather["time"]).tz_localize(None)
-    row["DATE"] = forecast_time
-    row["temperature"] = live_weather["temperature"]
-    row["relative_humidity"] = live_weather["relative_humidity"]
-    row["dew_point_temperature"] = live_weather["dew_point_temperature"]
-    row["dew_point_depression"] = (
-        row["temperature"] - row["dew_point_temperature"]
+def build_live_conditions(latitude: float, longitude: float) -> LiveConditions:
+    """Fetch live weather for a coordinate and normalize it."""
+
+    response = requests.get(
+        f"{LIVE_WEATHER_URL}/{latitude},{longitude}",
+        params={"format": "j1"},
+        headers={"User-Agent": "FogSphere/1.0"},
+        timeout=15,
     )
-    row["wind_speed"] = live_weather["wind_speed"]
-    row["wind_direction"] = live_weather["wind_direction"]
-    row["station_level_pressure"] = live_weather["station_level_pressure"]
-    row["visibility"] = live_weather["visibility"]
-    row["year"] = forecast_time.year
-    row["month"] = forecast_time.month
-    row["day"] = forecast_time.day
-    row["hour"] = forecast_time.hour
-    row["day_of_year"] = forecast_time.dayofyear
-    row["month_sin"] = np.sin(2 * np.pi * row["month"] / 12)
-    row["month_cos"] = np.cos(2 * np.pi * row["month"] / 12)
-    row["hour_sin"] = np.sin(2 * np.pi * row["hour"] / 24)
-    row["hour_cos"] = np.cos(2 * np.pi * row["hour"] / 24)
-    row["temp_dew_difference"] = row["temperature"] - row["dew_point_temperature"]
-    row["humidity_temp"] = row["relative_humidity"] * row["temperature"]
-    return row, forecast_time
+    response.raise_for_status()
+    payload = response.json()
+    current = payload.get("current_condition", [None])[0]
+    if current is None:
+        raise ValueError("Live weather response did not contain current conditions")
+    from prediction.features import conditions_from_provider
+
+    observed_at = pd.Timestamp.now(tz="UTC").floor("h")
+    provider_payload = {
+        "temperature": current.get("temp_C"),
+        "relative_humidity": current.get("humidity"),
+        "wind_speed": float(current["windspeedKmph"]) / 3.6,
+        "wind_direction": current.get("winddirDegree"),
+        "pressure": current.get("pressure"),
+        "visibility": float(current["visibility"]) * 1000,
+        "cloud_cover": current.get("cloudcover"),
+        "precipitation": current.get("precipMM"),
+        "observed_at": observed_at.isoformat(),
+    }
+    return conditions_from_provider(provider_payload, "wttr.in")
 
 
 @st.cache_data
@@ -346,13 +358,6 @@ def feature_contributions(_bundle_key: str) -> dict:
     return dict(sorted(contributions.items(), key=lambda item: item[1], reverse=True))
 
 
-def compass(degrees: float) -> str:
-    if pd.isna(degrees):
-        return "—"
-    points = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-    return points[int((degrees % 360) / 45) % 8]
-
-
 # --------------------------------------------------------------------------
 # App
 # --------------------------------------------------------------------------
@@ -376,13 +381,17 @@ station_data = station_data.sort_values("DATE")
 try:
     latitude = float(station_data["LATITUDE"].iloc[-1])
     longitude = float(station_data["LONGITUDE"].iloc[-1])
-    live_weather = load_live_weather(latitude, longitude)
-    row, forecast_time = build_live_prediction_row(station_data, live_weather)
+    conditions = build_live_conditions(latitude, longitude)
+    row, forecast_time = build_live_prediction_row(station_data, conditions)
 except (ValueError, KeyError, requests.RequestException) as error:
     st.error(f"Live weather is unavailable: {error}")
     st.stop()
+
+freshness = data_freshness(conditions.observed_at)
 stamp = forecast_time.strftime("%d %b %Y · %H:%M").upper()
-st.sidebar.markdown(f"**Live conditions:** {stamp}")
+st.sidebar.markdown(
+    f"**Live conditions:** {stamp} · {freshness['label']} ({age_text(freshness['age_minutes'])})"
+)
 
 predictions = {h: predict_fog(row, station, h, bundle) for h in bundle["horizons"]}
 p1 = predictions[1]
@@ -391,7 +400,6 @@ p1 = predictions[1]
 header_panel(station, stamp)
 
 # --- Headline metrics -----------------------------------------------------
-risk_color = {"LOW": "🟢", "MODERATE": "🟡", "HIGH": "🟠", "VERY HIGH": "🔴", "EXTREME": "⛔"}
 visibility_value = row["visibility"].iloc[0]
 if pd.isna(visibility_value):
     visibility_text, visibility_band = "—", "N/A"
@@ -432,6 +440,7 @@ chart_panel("FOG RISK TIMELINE", style_fig(timeline, 240), icon="📈",
             note="horizon = next 1 / 3 / 6 observations · dashed line = decision threshold")
 
 # --- Weather conditions ---------------------------------------------------
+conditions_summary = summarize_conditions(conditions)
 temp = row["temperature"].iloc[0]
 humidity = row["relative_humidity"].iloc[0]
 dew_point = row["dew_point_temperature"].iloc[0]
@@ -461,7 +470,7 @@ if contributions:
     )
     importance_fig.update_traces(marker_line_width=0)
     chart_panel("WHY THIS PREDICTION", style_fig(importance_fig, 250), icon="🔬",
-                note="aggregated random-forest feature importances")
+                note="aggregated random-forest feature importances (model-level)")
 
 # --- Historical analysis --------------------------------------------------
 fog_frequency = float(station_data["fog"].mean() * 100)
@@ -518,7 +527,7 @@ chart_panel("RISK MAP", map_fig, icon="🗺️")
 
 # --- What-if simulator ----------------------------------------------------
 with st.container(border=True):
-    st.markdown('<div class="tpanel-title">🔬 WHAT-IF SIMULATOR</div>', unsafe_allow_html=True)
+    st.markdown('<div class="tpanel-title">🔬 WHAT-IF SIMULATOR <span class="note">Simulation</span></div>', unsafe_allow_html=True)
     sim_columns = st.columns(3)
     new_humidity = sim_columns[0].slider("💧 Humidity (%)", 0, 100,
                                          int(humidity) if not pd.isna(humidity) else 50)
@@ -527,26 +536,33 @@ with st.container(border=True):
     new_wind = sim_columns[2].slider("💨 Wind speed (m/s)", 0.0, 25.0,
                                      float(wind_speed) if not pd.isna(wind_speed) else 3.0, 0.1)
 
-    simulated = row.copy()
-    simulated["temperature"] = new_temperature
-    simulated["relative_humidity"] = new_humidity
-    simulated["wind_speed"] = new_wind
-    simulated["dew_point_depression"] = new_temperature - simulated["dew_point_temperature"]
-    simulated["temp_dew_difference"] = new_temperature - simulated["dew_point_temperature"]
-    simulated["humidity_temp"] = new_humidity * new_temperature
+    from prediction.features import apply_overrides
+
+    simulated = apply_overrides(
+        row,
+        {"temperature": new_temperature, "relative_humidity": new_humidity, "wind_speed": new_wind},
+    )
     simulated_result = predict_fog(simulated, station, 1, bundle)
 
     st.markdown(
         f'<div class="sim-result"><div class="metric-label">SIMULATED FOG RISK · NEXT OBSERVATION</div>'
         f'<div class="val">{simulated_result["fog_probability"]:.0%}</div>'
         f'{chip(simulated_result["risk"])}</div>'
-        f'<div class="note" style="margin-top:6px">Dew point, station-history lags, and all other conditions stay fixed '
-        f'at the {stamp} observation.</div>',
+        f'<div class="note" style="margin-top:6px">Original risk {p1["fog_probability"]:.0%} · '
+        f'Dew point, station-history lags, and all other conditions stay fixed '
+        f'at the {stamp} observation. This does not alter the production model.</div>',
         unsafe_allow_html=True,
     )
 
+# --- Travel advisory ------------------------------------------------------
+advisory_html = (
+    f'<div class="advisory"><b>{chip(p1["risk"])}</b> {risk_advisory(p1["risk"])}'
+    f'<div class="note" style="margin-top:6px">{RISK_DISCLAIMER}</div></div>'
+)
+panel("⚠️ TRAVEL ADVISORY", advisory_html, icon="⚠️")
+
 # --- Footer ---------------------------------------------------------------
-panel("", '<span class="note">Live-condition fog-risk estimate using wttr.in weather and station-history features. '
-           'Fog probability is a model estimate, not a guaranteed probability. '
+panel("", f'<span class="note">Live-condition fog-risk estimate using wttr.in weather and station-history features. '
+           f'Fog probability is a model estimate, not a guaranteed probability. '
            f'Model test ROC-AUC {bundle["metrics"][1]["test"]["roc_auc"]:.2f} (next-observation horizon). '
-           'GHCNh visibility values are encoded; units are not established by this repository.</span>')
+           f'GHCNh visibility values are encoded; units are not established by this repository.</span>')

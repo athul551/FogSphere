@@ -1,0 +1,12 @@
+name: fog_prediction
+channels:
+  - snowflake
+dependencies:
+  - python=3.11
+  - streamlit
+  - pandas
+  - numpy
+  - scikit-learn
+  - joblib
+  - plotly
+  - requests
