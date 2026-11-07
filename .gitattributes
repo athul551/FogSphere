@@ -1,1 +1,7 @@
 *.psv filter=lfs diff=lfs merge=lfs -text
+data/raw/*.psv filter=lfs diff=lfs merge=lfs -text
+model/fog_forecast.joblib filter=lfs diff=lfs merge=lfs -text
+data/processed/weather_dataset.csv filter=lfs diff=lfs merge=lfs -text
+data/processed/weather.csv filter=lfs diff=lfs merge=lfs -text
+*.joblib filter=lfs diff=lfs merge=lfs -text
+*.csv filter=lfs diff=lfs merge=lfs -text

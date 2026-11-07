@@ -26,10 +26,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Path, Query, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -68,11 +68,82 @@ app.add_middleware(
     allow_origins=settings.allowed_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "Accept", "Authorization", "X-API-Key"],
 )
 
 limiter = Limiter(key_func=get_remote_address, default_limits=[])
 app.state.limiter = limiter
+
+
+# --------------------------------------------------------------------------
+# API key authentication (optional; required before public deployment)
+# --------------------------------------------------------------------------
+
+from fastapi.security import APIKeyHeader  # noqa: E402
+
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def verify_api_key(api_key: str | None = Security(_api_key_header)) -> None:
+    """Reject requests when an API key is configured but missing or wrong."""
+
+    if not settings.require_api_key:
+        return
+    if not api_key or api_key != settings.api_key:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "unauthorized", "message": "A valid X-API-Key header is required."},
+        )
+
+
+# --------------------------------------------------------------------------
+# Response schemas
+# --------------------------------------------------------------------------
+
+class HealthResponse(BaseModel):
+    status: str
+    model_available: bool
+    weather_provider: str
+    stations_loaded: int
+    time_utc: str
+    model_version: str | None = None
+    data_timestamp: str | None = None
+
+
+class ModelInfoResponse(BaseModel):
+    model_version: str | None = None
+    algorithm: str | None = None
+    trained_at: str | None = None
+    data_timestamp: str | None = None
+    dataset_version: str | None = None
+    horizons: list[int] = []
+    features: list[str] = []
+    thresholds: dict[str, float] = {}
+    metrics: dict[str, dict] = {}
+    split: dict = {}
+    calibration: dict = {}
+    visibility_used_as_feature: bool = False
+    lag_semantics: str | None = None
+
+
+class FogPredictionResponse(BaseModel):
+    location: str | None = None
+    horizon_hours: int = 1
+    status: str = "ok"
+    fog_probability: float | None = None
+    risk: str | None = None
+    predicted_fog: bool | None = None
+    predicted_class: str | None = None
+    threshold: float | None = None
+    interpretation: str | None = None
+    model_version: str | None = None
+    data_timestamp: str | None = None
+    dataset_version: str | None = None
+    confidence: float | None = None
+    station_distance_km: float | None = None
+    feature_freshness: dict = {}
+    insufficient_reason: str | None = None
+    ood_reason: str | None = None
 
 
 @app.exception_handler(RateLimitExceeded)
@@ -157,10 +228,12 @@ def _station_or_404(station_id: str):
 # Health / meta
 # --------------------------------------------------------------------------
 
-@app.get("/api/health")
+@app.get("/api/health", response_model=HealthResponse)
 def health():
+    bundle = None
+    model_ok = True
     try:
-        model_ok = _fog.bundle is not None
+        bundle = _fog.bundle
     except ModelUnavailableError:
         model_ok = False
     return {
@@ -169,6 +242,8 @@ def health():
         "weather_provider": settings.weather_provider,
         "stations_loaded": len(_station_store.stations),
         "time_utc": datetime.now(timezone.utc).isoformat(),
+        "model_version": bundle.get("model_version") if bundle else None,
+        "data_timestamp": bundle.get("trained_at") if bundle else None,
     }
 
 
@@ -184,7 +259,7 @@ def risk_bands():
     }
 
 
-@app.get("/api/fog/model")
+@app.get("/api/fog/model", response_model=ModelInfoResponse)
 def model_info():
     try:
         return _fog.model_info()
@@ -266,7 +341,107 @@ def current_weather(
 # Fog prediction
 # --------------------------------------------------------------------------
 
-@app.get("/api/fog/predict")
+@app.get(
+    "/api/fog/predict",
+    dependencies=[Depends(verify_api_key)],
+    openapi_extra={
+        "examples": [
+            {
+                "summary": "Trusted prediction with sufficient history",
+                "value": {
+                    "station": {
+                        "station_id": "INM00043339",
+                        "name": "Kodaikanal",
+                        "latitude": 10.23,
+                        "longitude": 77.47,
+                        "elevation": 2343.0,
+                        "country": "IN",
+                        "state": "",
+                        "wmo_id": None,
+                        "icao": None,
+                        "distance_km": 0.0,
+                    },
+                    "has_history": True,
+                    "weather_note": None,
+                    "freshness": {"status": "live", "age_minutes": 12.0, "label": "Live"},
+                    "age_text": "12 min ago",
+                    "prediction": {
+                        "location": "Kodaikanal",
+                        "horizon_hours": 1,
+                        "status": "ok",
+                        "fog_probability": 0.18,
+                        "risk": "LOW",
+                        "predicted_fog": False,
+                        "predicted_class": "NO FOG",
+                        "threshold": 0.10,
+                        "interpretation": "Model-estimated fog probability from historical-condition features",
+                        "model_version": "fog-rf-v2",
+                        "data_timestamp": "2026-11-03",
+                        "dataset_version": "ghcnh-fog-v1",
+                        "confidence": 0.82,
+                        "station_distance_km": 0.0,
+                        "feature_freshness": {"max_lag_hours": 24, "latest_observation_age_hours": 0.5, "status": "fresh"},
+                        "insufficient_reason": None,
+                        "ood_reason": None,
+                    },
+                    "conditions": {
+                        "temperature": "12 °C",
+                        "relative_humidity": "94 %",
+                        "dew_point": "11 °C",
+                        "observed_at": "2026-11-03T06:30:00+00:00",
+                        "provider": "wttr.in",
+                    },
+                },
+            },
+            {
+                "summary": "Insufficient history",
+                "value": {
+                    "station": {
+                        "station_id": "INM00043339",
+                        "name": "Kodaikanal",
+                        "latitude": 10.23,
+                        "longitude": 77.47,
+                        "elevation": 2343.0,
+                        "country": "IN",
+                        "state": "",
+                        "wmo_id": None,
+                        "icao": None,
+                        "distance_km": 0.0,
+                    },
+                    "has_history": True,
+                    "weather_note": None,
+                    "freshness": {"status": "live", "age_minutes": 12.0, "label": "Live"},
+                    "age_text": "12 min ago",
+                    "prediction": {
+                        "location": "Kodaikanal",
+                        "horizon_hours": 1,
+                        "status": "insufficient_history",
+                        "fog_probability": None,
+                        "risk": None,
+                        "predicted_fog": None,
+                        "predicted_class": None,
+                        "threshold": None,
+                        "interpretation": "Prediction withheld: Insufficient history or missing conditions for: temperature_lag_24h",
+                        "model_version": "fog-rf-v2",
+                        "data_timestamp": "2026-11-03",
+                        "dataset_version": "ghcnh-fog-v1",
+                        "confidence": None,
+                        "station_distance_km": 0.0,
+                        "feature_freshness": {"max_lag_hours": 24, "latest_observation_age_hours": None, "status": "unknown"},
+                        "insufficient_reason": "Insufficient history or missing conditions for: temperature_lag_24h",
+                        "ood_reason": None,
+                    },
+                    "conditions": {
+                        "temperature": "Unavailable",
+                        "relative_humidity": "Unavailable",
+                        "observed_at": None,
+                        "provider": "wttr.in",
+                    },
+                },
+            },
+        ],
+    },
+)
 def fog_predict(
     lat: float = Query(..., ge=-90, le=90),
     lon: float = Query(..., ge=-180, le=180),
@@ -298,18 +473,32 @@ def fog_predict(
         "freshness": freshness,
         "age_text": age_text(freshness["age_minutes"]),
         "prediction": {
-            "fog_probability": prediction["fog_probability"],
-            "risk_level": prediction["risk"],
-            "predicted_class": "FOG" if prediction["predicted_fog"] else "NO FOG",
-            "model_threshold": prediction["threshold"],
-            "horizon": prediction["horizon_hours"],
-            "interpretation": prediction["interpretation"],
+            "location": prediction.get("location"),
+            "horizon_hours": prediction.get("horizon_hours"),
+            "status": prediction.get("status"),
+            "fog_probability": prediction.get("fog_probability"),
+            "risk": prediction.get("risk"),
+            "predicted_fog": prediction.get("predicted_fog"),
+            "predicted_class": prediction.get("predicted_class"),
+            "threshold": prediction.get("threshold"),
+            "interpretation": prediction.get("interpretation"),
+            "model_version": prediction.get("model_version"),
+            "data_timestamp": prediction.get("data_timestamp"),
+            "dataset_version": prediction.get("dataset_version"),
+            "confidence": prediction.get("confidence"),
+            "station_distance_km": prediction.get("station_distance_km"),
+            "feature_freshness": prediction.get("feature_freshness"),
+            "insufficient_reason": prediction.get("insufficient_reason"),
+            "ood_reason": prediction.get("ood_reason"),
         },
         "conditions": summarize_conditions(conditions),
     }
 
 
-@app.get("/api/fog/nearby-stations")
+@app.get(
+    "/api/fog/nearby-stations",
+    dependencies=[Depends(verify_api_key)],
+)
 def fog_nearby_stations(
     lat: float = Query(..., ge=-90, le=90),
     lon: float = Query(..., ge=-180, le=180),
@@ -338,10 +527,17 @@ def fog_nearby_stations(
                 "freshness": freshness,
                 "age_text": age_text(freshness["age_minutes"]),
                 "conditions": summarize_conditions(conditions),
-                "fog_probability": prediction["fog_probability"],
-                "risk_level": prediction["risk"],
-                "predicted_class": "FOG" if prediction["predicted_fog"] else "NO FOG",
-                "model_threshold": prediction["threshold"],
+                "fog_probability": prediction.get("fog_probability"),
+                "risk_level": prediction.get("risk"),
+                "predicted_class": prediction.get("predicted_class"),
+                "predicted_fog": prediction.get("predicted_fog"),
+                "status": prediction.get("status"),
+                "confidence": prediction.get("confidence"),
+                "model_version": prediction.get("model_version"),
+                "data_timestamp": prediction.get("data_timestamp"),
+                "insufficient_reason": prediction.get("insufficient_reason"),
+                "ood_reason": prediction.get("ood_reason"),
+                "model_threshold": prediction.get("threshold"),
             }
         )
 
@@ -356,7 +552,10 @@ def fog_nearby_stations(
     }
 
 
-@app.get("/api/fog/timeline")
+@app.get(
+    "/api/fog/timeline",
+    dependencies=[Depends(verify_api_key)],
+)
 def fog_timeline(
     lat: float = Query(..., ge=-90, le=90),
     lon: float = Query(..., ge=-180, le=180),
@@ -374,7 +573,10 @@ def fog_timeline(
     return result
 
 
-@app.post("/api/fog/simulate")
+@app.post(
+    "/api/fog/simulate",
+    dependencies=[Depends(verify_api_key)],
+)
 def fog_simulate(request: SimulationRequest):
     try:
         result = _fog.simulate(
@@ -440,6 +642,24 @@ def historical_available_stations():
         ],
         "note": "Stations with GHCNh training history available for historical analysis.",
     }
+
+
+@app.get(
+    "/api/historical/prediction-vs-observation",
+    dependencies=[Depends(verify_api_key)],
+)
+def historical_prediction_vs_observation(
+    station_id: str = Path(..., description="GHCN station ID"),
+    horizon: int = Query(1, ge=1, le=24, description="Prediction horizon in observations"),
+):
+    """Historical prediction-vs-observation points for one station."""
+
+    try:
+        return _fog.prediction_history(station_id, horizon=horizon)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ModelUnavailableError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
 
 # --------------------------------------------------------------------------

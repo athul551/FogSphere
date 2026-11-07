@@ -410,12 +410,28 @@ else:
     vis_percentile = float((history <= visibility_value).mean() * 100)
     visibility_band = "HIGH" if vis_percentile < 25 else "MODERATE" if vis_percentile < 50 else "LOW"
 
-status = "FOG LIKELY" if p1["predicted_fog"] else "NO FOG"
-status_icon = "🟠" if p1["predicted_fog"] else "🟢"
+prediction_status = p1.get("status") or "ok"
+fog_probability = p1.get("fog_probability")
+risk_level_value = p1.get("risk")
+predicted_fog = p1.get("predicted_fog")
+threshold_value = p1.get("threshold")
+
+if prediction_status != "ok" or fog_probability is None:
+    status = (
+        "INSUFFICIENT HISTORY"
+        if prediction_status == "insufficient_history"
+        else "OUT OF DISTRIBUTION"
+        if prediction_status == "out_of_distribution"
+        else "UNAVAILABLE"
+    )
+    status_icon = "🔴"
+else:
+    status = "FOG LIKELY" if predicted_fog else "NO FOG"
+    status_icon = "🟠" if predicted_fog else "🟢"
 
 columns = st.columns(3)
 columns[0].markdown(
-    metric_box("FOG RISK", f"{p1['fog_probability']:.0%}", chip(p1["risk"]), small=True),
+    metric_box("FOG RISK", f"{fog_probability:.0%}" if fog_probability is not None else "—", chip(risk_level_value) if risk_level_value else chip("VERY LOW"), small=True),
     unsafe_allow_html=True,
 )
 columns[1].markdown(
@@ -423,19 +439,19 @@ columns[1].markdown(
     unsafe_allow_html=True,
 )
 columns[2].markdown(
-    metric_box("STATUS", f"{status_icon} {status}", f"next-observation threshold {p1['threshold']:.0%}", small=True),
+    metric_box("STATUS", f"{status_icon} {status}", f"next-observation threshold {f'{threshold_value:.0%}' if threshold_value is not None else 'n/a'}", small=True),
     unsafe_allow_html=True,
 )
 
 # --- Timeline -------------------------------------------------------------
 timeline = go.Figure(go.Scatter(
     x=[f"{(forecast_time.hour + h) % 24:02d}:00" for h in bundle["horizons"]],
-    y=[predictions[h]["fog_probability"] for h in bundle["horizons"]],
+    y=[float(predictions[h]["fog_probability"]) if predictions[h]["fog_probability"] is not None else 0.0 for h in bundle["horizons"]],
     mode="lines+markers",
     line=dict(color="#4ade80", width=2),
     marker=dict(size=9, color="#67e8f9"),
 ))
-timeline.add_hline(y=p1["threshold"], line_dash="dot", line_color="#6b7280")
+timeline.add_hline(y=float(p1.get("threshold") or 0.0), line_dash="dot", line_color="#6b7280")
 chart_panel("FOG RISK TIMELINE", style_fig(timeline, 240), icon="📈",
             note="horizon = next 1 / 3 / 6 observations · dashed line = decision threshold")
 

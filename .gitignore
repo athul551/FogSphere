@@ -1,3 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Generated datasets and logs (recreate via the download/training pipeline)
 data/raw/
-*.psv
-station/
+data/processed/*.csv
+data/processed/fog_training.csv
+
+# Frontend build output and dependencies
+web/dist/
+web/node_modules/
+
+# Streamlit / API runtime artifacts
+.streamlit/
+logs/

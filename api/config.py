@@ -2,7 +2,8 @@
 
 All settings can be overridden with environment variables (a local ``.env`` is
 loaded when present). API keys are never hardcoded; they are read from the
-environment only.
+environment only. When ``FOG_API_KEY`` is set, prediction endpoints require the
+matching ``X-API-Key`` header.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ class Settings:
     # Optional API keys for future providers (never required for wttr.in).
     open_weather_key: str = os.getenv("OPENWEATHER_API_KEY", "")
     weatherapi_key: str = os.getenv("WEATHERAPI_KEY", "")
+    api_key: str = os.getenv("FOG_API_KEY", "")
 
     # Station search
     default_radius_km: float = _env_float("STATION_RADIUS_KM", 100.0)
@@ -65,16 +67,19 @@ class Settings:
     station_list_path: Path = PROJECT_ROOT / "data" / "stations" / "ghcnh-station-list.csv"
     model_path: Path = PROJECT_ROOT / "model" / "fog_forecast.joblib"
 
-    # CORS
+    # CORS: strict allow-list only (defaults are local development origins).
     allowed_origins: list = field(
         default_factory=lambda: [
             origin.strip()
             for origin in os.getenv(
-                "CORS_ORIGINS", "http://localhost:5173,http://localhost:8000"
+                "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
             ).split(",")
             if origin.strip()
         ]
     )
+
+    # API key enforcement (optional; required before public deployment).
+    require_api_key: bool = bool(os.getenv("FOG_API_KEY", ""))
 
 
 def load_settings() -> Settings:

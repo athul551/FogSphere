@@ -1,105 +1,258 @@
-"""Train leakage-safe multi-horizon fog models."""
+"""Train leakage-safe multi-horizon fog models.
+
+The pipeline is deliberately reproducible:
+
+1. Load and validate observations, derive fog labels from GHCNh present-weather codes.
+2. Build station-isolated lag/trend features and future-observation targets.
+3. Split chronologically by configured dates (no random shuffling, no leakage).
+4. Compare candidate models (calibrated Random Forest, Random Forest, logistic
+   regression), pick the best on the validation split, sweep the decision threshold
+   on the validation split, and report test-split metrics with confidence intervals.
+5. Save the model, feature list, thresholds, metrics, and dataset version together.
+"""
 
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score
 from sklearn.pipeline import Pipeline
 
 try:
+    from training.config import TrainingConfig, load_training_config, split_bounds
     from training.feature_engineering import HORIZONS, build_forecast_dataset, predictor_columns
+    from training.metrics import choose_threshold, confidence_intervals, evaluate_metrics
     from training.preprocess import DEFAULT_DATASET, load_observations
 except ModuleNotFoundError:
+    from config import TrainingConfig, load_training_config, split_bounds
     from feature_engineering import HORIZONS, build_forecast_dataset, predictor_columns
+    from metrics import choose_threshold, confidence_intervals, evaluate_metrics
     from preprocess import DEFAULT_DATASET, load_observations
 
 
 DEFAULT_MODEL_PATH = Path("model/fog_forecast.joblib")
-THRESHOLDS = tuple(round(value, 2) for value in [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60])
 
 
-def _chronological_split(data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    ordered = data.sort_values("DATE").reset_index(drop=True)
-    train_end = int(len(ordered) * 0.70)
-    validation_end = int(len(ordered) * 0.85)
-    return ordered.iloc[:train_end], ordered.iloc[train_end:validation_end], ordered.iloc[validation_end:]
+def _date_bound(value) -> date:
+    return value if isinstance(value, date) else date.fromisoformat(str(value))
 
 
-def _score_threshold(y_true: pd.Series, probabilities: pd.Series) -> dict:
-    scores = []
-    for threshold in THRESHOLDS:
-        predictions = (probabilities >= threshold).astype(int)
-        scores.append({
-            "threshold": threshold,
-            "precision": precision_score(y_true, predictions, zero_division=0),
-            "recall": recall_score(y_true, predictions, zero_division=0),
-            "f1": f1_score(y_true, predictions, zero_division=0),
-        })
-    return max(scores, key=lambda row: (row["f1"], row["recall"]))
+def split_frame(frame: pd.DataFrame, config: TrainingConfig) -> dict[str, pd.DataFrame]:
+    """Chronological train/validation/test split defined by explicit dates."""
+
+    stamps = pd.to_datetime(frame["DATE"], errors="coerce")
+    train = frame[(stamps >= pd.Timestamp(_date_bound(config.train_start))) & (stamps <= pd.Timestamp(_date_bound(config.train_end)))].copy()
+    validation = frame[
+        (stamps > pd.Timestamp(_date_bound(config.train_end)))
+        & (stamps <= pd.Timestamp(_date_bound(config.validation_end)))
+    ].copy()
+    test = frame[
+        (stamps > pd.Timestamp(_date_bound(config.validation_end)))
+        & (stamps <= pd.Timestamp(_date_bound(config.test_end)))
+    ].copy()
+    return {"train": train, "validation": validation, "test": test}
 
 
-def _metrics(y_true: pd.Series, probabilities: pd.Series, threshold: float) -> dict:
-    predictions = (probabilities >= threshold).astype(int)
-    result = {
-        "threshold": threshold,
-        "precision": precision_score(y_true, predictions, zero_division=0),
-        "recall": recall_score(y_true, predictions, zero_division=0),
-        "f1": f1_score(y_true, predictions, zero_division=0),
-        "pr_auc": average_precision_score(y_true, probabilities),
-    }
-    result["roc_auc"] = roc_auc_score(y_true, probabilities) if y_true.nunique() > 1 else None
-    return result
+def _imputer() -> SimpleImputer:
+    return SimpleImputer(strategy="median", add_indicator=True)
 
 
-def train_model(dataset_path: str | Path = DEFAULT_DATASET, model_path: str | Path = DEFAULT_MODEL_PATH) -> dict:
+def _candidate_pipelines() -> list[dict]:
+    """Candidate models to compare; calibrated ensemble is preferred when available."""
+
+    rf = RandomForestClassifier(
+        n_estimators=250, max_depth=16, min_samples_leaf=2, class_weight="balanced",
+        random_state=42, n_jobs=-1,
+    )
+    return [
+        {
+            "name": "random_forest_calibrated",
+            "pipeline": Pipeline([("imputer", _imputer()), ("model", CalibratedClassifierCV(rf, method="sigmoid", cv=3))]),
+        },
+        {
+            "name": "random_forest_balanced",
+            "pipeline": Pipeline([
+                ("imputer", _imputer()),
+                ("model", RandomForestClassifier(
+                    n_estimators=250, max_depth=16, min_samples_leaf=2, class_weight="balanced",
+                    random_state=42, n_jobs=-1,
+                )),
+            ]),
+        },
+        {
+            "name": "logistic_regression_balanced",
+            "pipeline": Pipeline([
+                ("imputer", _imputer()),
+                ("model", LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)),
+            ]),
+        },
+    ]
+
+
+def _train(pipeline: Pipeline, train_rows: pd.DataFrame, target: str, features: list[str]) -> Pipeline:
+    pipeline.fit(train_rows[features], train_rows[target].astype(int))
+    return pipeline
+
+
+def _probabilities(pipeline: Pipeline, rows: pd.DataFrame, features: list[str]) -> list[float]:
+    return [float(value) for value in pipeline.predict_proba(rows[features])[:, 1]]
+
+
+def _calibration_info(pipeline: Pipeline) -> dict:
+    estimator = pipeline.named_steps.get("model") if hasattr(pipeline, "named_steps") else pipeline
+    calibrated = hasattr(estimator, "calibrated_classifiers_")
+    return {"method": "sigmoid" if calibrated else "none", "calibrated": calibrated}
+
+
+def train_model(
+    dataset_path: str | Path = DEFAULT_DATASET,
+    model_path: str | Path = DEFAULT_MODEL_PATH,
+    config: TrainingConfig | None = None,
+) -> dict:
+    """Train, evaluate, and save the fog forecast bundle."""
+
+    cfg = config or load_training_config()
     observations, cleaning_report = load_observations(dataset_path)
     forecast_data = build_forecast_dataset(observations)
     features = predictor_columns()
-    train_rows, validation_rows, test_rows = _chronological_split(forecast_data)
-    models, thresholds, metrics = {}, {}, {}
+    stations = list(cfg.station_ids())
 
-    for horizon in HORIZONS:
+    forecast_data = forecast_data.loc[forecast_data["STATION"].isin(stations)].copy()
+    if forecast_data.empty:
+        raise ValueError(f"No training rows found for stations {stations}")
+    splits = split_frame(forecast_data, cfg)
+    train_rows, validation_rows, test_rows = splits["train"], splits["validation"], splits["test"]
+
+    models: dict[int, Pipeline] = {}
+    thresholds: dict[int, float] = {}
+    metrics: dict[int, dict] = {}
+    candidate_log: list[dict] = []
+    best_by_horizon: dict[int, dict] = {}
+
+    for horizon in cfg.horizons:
         target = f"fog_{horizon}h"
-        train_rows_h = train_rows.dropna(subset=[target])
-        validation_rows_h = validation_rows.dropna(subset=[target])
-        test_rows_h = test_rows.dropna(subset=[target])
-        if train_rows_h[target].nunique() < 2:
-            raise ValueError(f"Training target {target} does not contain both classes")
-        pipeline = Pipeline([
-            ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
-            ("model", RandomForestClassifier(n_estimators=250, max_depth=16, min_samples_leaf=2,
-                                               class_weight="balanced", random_state=42, n_jobs=-1)),
-        ])
-        pipeline.fit(train_rows_h[features], train_rows_h[target].astype(int))
-        validation_probabilities = pipeline.predict_proba(validation_rows_h[features])[:, 1]
-        threshold_result = _score_threshold(validation_rows_h[target].astype(int), validation_probabilities)
-        test_probabilities = pipeline.predict_proba(test_rows_h[features])[:, 1]
+        train_h = train_rows.dropna(subset=[target])
+        validation_h = validation_rows.dropna(subset=[target])
+        test_h = test_rows.dropna(subset=[target])
+        if train_h[target].nunique() < 2 or validation_h[target].nunique() < 2:
+            raise ValueError(f"Horizon {horizon}h target needs both classes in train/validation")
+
+        best: dict | None = None
+        for candidate in _candidate_pipelines():
+            pipeline = _train(candidate["pipeline"], train_h, target, features)
+            probabilities = _probabilities(pipeline, validation_h, features)
+            choice = choose_threshold(validation_h[target].astype(int).tolist(), probabilities, cfg.thresholds)
+            candidate_record = {
+                "name": candidate["name"],
+                "pipeline": pipeline,
+                "threshold": choice["threshold"],
+                "validation_f1": choice["f1"],
+                "validation_pr_auc": float(
+                    average_precision_score(validation_h[target].astype(int).tolist(), probabilities)
+                ),
+                "validation_metrics": {
+                    "threshold": choice["threshold"],
+                    "precision": choice["precision"],
+                    "recall": choice["recall"],
+                    "f1": choice["f1"],
+                    "pr_auc": float(
+                        average_precision_score(validation_h[target].astype(int).tolist(), probabilities)
+                    ),
+                },
+            }
+            candidate_log.append({k: v for k, v in candidate_record.items() if k != "pipeline"})
+            if best is None or candidate_record["validation_f1"] > best["validation_f1"]:
+                best = candidate_record
+
+        assert best is not None
+        pipeline = best["pipeline"]
+        threshold = float(best["threshold"])
+        thresholds[horizon] = threshold
+
+        test_probabilities = _probabilities(pipeline, test_h, features)
+        test_metrics = evaluate_metrics(test_h[target].astype(int).tolist(), test_probabilities, threshold)
+        intervals = confidence_intervals(
+            test_h[target].astype(int).tolist(), test_probabilities, threshold,
+            n_bootstrap=cfg.ci_samples, confidence_level=cfg.ci_confidence_level,
+        )
         models[horizon] = pipeline
-        thresholds[horizon] = threshold_result["threshold"]
         metrics[horizon] = {
-            "validation": threshold_result,
-            "test": _metrics(test_rows_h[target].astype(int), test_probabilities, thresholds[horizon]),
-            "test_rows": len(test_rows_h),
-            "test_fog_rows": int(test_rows_h[target].sum()),
+            "validation": best["validation_metrics"],
+            "test": test_metrics,
+            "confidence_intervals": intervals,
+            "test_rows": int(len(test_h)),
+            "test_fog_rows": int(test_h[target].sum()),
         }
-        print(f"{horizon}h: threshold={thresholds[horizon]:.2f} precision={metrics[horizon]['test']['precision']:.3f} "
-              f"recall={metrics[horizon]['test']['recall']:.3f} f1={metrics[horizon]['test']['f1']:.3f} "
-              f"pr_auc={metrics[horizon]['test']['pr_auc']:.3f}")
+        best_by_horizon[horizon] = best
+        print(
+            f"{horizon}h: model={best['name']} threshold={threshold:.2f} "
+            f"precision={test_metrics['precision']:.3f} recall={test_metrics['recall']:.3f} "
+            f"f1={test_metrics['f1']:.3f} pr_auc={test_metrics['pr_auc']:.3f} "
+            f"roc_auc={test_metrics['roc_auc']:.3f} ci_f1=[{intervals['f1']['lower']:.3f}, {intervals['f1']['upper']:.3f}]"
+        )
+
+    training_context: dict = {"feature_ranges": {}, "stations": []}
+    horizon0 = min(cfg.horizons)
+    sample = train_rows.dropna(subset=[f"fog_{horizon0}h"])
+    for column in features:
+        if column not in sample.columns:
+            continue
+        series = sample[column].dropna()
+        if not series.empty:
+            training_context["feature_ranges"][column] = {
+                "min": float(series.min()),
+                "max": float(series.max()),
+            }
+    for station_id, group in train_rows.groupby("STATION", sort=False):
+        training_context["stations"].append(
+            {
+                "station_id": str(station_id),
+                "latitude": float(group["LATITUDE"].iloc[0]),
+                "longitude": float(group["LONGITUDE"].iloc[0]),
+            }
+        )
 
     bundle = {
-        "models": models, "features": features, "thresholds": thresholds, "horizons": list(HORIZONS),
-        "metrics": metrics, "split": {"train": len(train_rows), "validation": len(validation_rows), "test": len(test_rows)},
-        "cleaning_report": cleaning_report.__dict__, "dataset_path": str(dataset_path),
-        "trained_at": datetime.now(timezone.utc).isoformat(), "model_version": "forecast-rf-v1",
+        "model_version": cfg.model_version,
+        "algorithm": best_by_horizon[horizon0]["name"],
+        "horizons": [int(horizon) for horizon in cfg.horizons],
+        "features": list(features),
+        "models": models,
+        "thresholds": {int(horizon): float(thresholds[horizon]) for horizon in thresholds},
+        "metrics": metrics,
+        "split": {
+            "train": int(len(train_rows)),
+            "validation": int(len(validation_rows)),
+            "test": int(len(test_rows)),
+            "bounds": {key: [str(value[0]), str(value[1])] for key, value in split_bounds(cfg).items()},
+        },
+        "cleaning_report": cleaning_report.__dict__,
+        "dataset_version": cfg.dataset_version,
+        "dataset_path": str(dataset_path),
+        "trained_at": date.today().isoformat(),
+        "model_family": "gradient_boosting_or_forest",
         "visibility_used_as_feature": False,
         "lag_semantics": "previous observations within station; source data is irregular",
+        "calibration": _calibration_info(models[min(cfg.horizons)]),
+        "training_context": training_context,
+        "candidates": candidate_log,
+        "config": {
+            "stations": list(stations),
+            "horizons": [int(horizon) for horizon in cfg.horizons],
+            "split": {key: [str(value[0]), str(value[1])] for key, value in split_bounds(cfg).items()},
+            "thresholds": [float(value) for value in cfg.thresholds],
+            "dataset_version": cfg.dataset_version,
+            "model_version": cfg.model_version,
+        },
     }
     output_path = Path(model_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,8 +265,40 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", default=str(DEFAULT_DATASET))
     parser.add_argument("--output", default=str(DEFAULT_MODEL_PATH))
+    parser.add_argument("--stations", default=None, help="Comma-separated GHCN station IDs")
+    parser.add_argument("--horizons", default=None, help="Comma-separated horizon hours, e.g. 1,3,6")
     args = parser.parse_args()
-    train_model(args.data, args.output)
+
+    config = load_training_config()
+    if args.stations:
+        config = TrainingConfig(
+            stations=tuple(args.stations.split(",")),
+            horizons=config.horizons,
+            train_start=config.train_start,
+            train_end=config.train_end,
+            validation_start=config.validation_start,
+            validation_end=config.validation_end,
+            test_start=config.test_start,
+            test_end=config.test_end,
+            model_version=config.model_version,
+            dataset_version=config.dataset_version,
+        )
+    if args.horizons:
+        horizons = tuple(int(token) for token in args.horizons.split(",") if token.strip().isdigit())
+        if horizons:
+            config = TrainingConfig(
+                stations=config.stations,
+                horizons=horizons,
+                train_start=config.train_start,
+                train_end=config.train_end,
+                validation_start=config.validation_start,
+                validation_end=config.validation_end,
+                test_start=config.test_start,
+                test_end=config.test_end,
+                model_version=config.model_version,
+                dataset_version=config.dataset_version,
+            )
+    train_model(args.data, args.output, config)
 
 
 if __name__ == "__main__":

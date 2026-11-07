@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import api from './api'
 import { REFERENCE_LOCATIONS, formatCoords, getUserLocation } from './geolocation'
 import RiskMap from './components/RiskMap'
+import PredictionVsObservation from './components/PredictionVsObservation'
 
 const RISK_COLORS = {
   'VERY LOW': '#22c55e',
@@ -62,6 +63,9 @@ export default function App() {
   const [explanation, setExplanation] = useState(null)
   const [modelInfo, setModelInfo] = useState(null)
 
+  const [pvo, setPvo] = useState(null)
+  const [pvoLoading, setPvoLoading] = useState(false)
+
   const [sim, setSim] = useState(null)
   const [simLoading, setSimLoading] = useState(false)
 
@@ -120,7 +124,7 @@ export default function App() {
     }
   }, [loadAll, radiusKm, stationLimit])
 
-  const useReferenceLocation = useCallback(
+  const applyReferenceLocation = useCallback(
     (place) => {
       setLocating(true)
       setLocationError(null)
@@ -146,6 +150,27 @@ export default function App() {
       .then(setHistorical)
       .catch(() => setHistorical(null))
       .finally(() => setHistLoading(false))
+  }, [selectedStationId])
+
+  // Historical prediction-vs-observation points for the selected station
+  useEffect(() => {
+    if (!selectedStationId) return
+    let cancelled = false
+    setPvoLoading(true)
+    api
+      .historicalPredictionVsObservation(selectedStationId, 1)
+      .then((result) => {
+        if (!cancelled) setPvo(result)
+      })
+      .catch(() => {
+        if (!cancelled) setPvo(null)
+      })
+      .finally(() => {
+        if (!cancelled) setPvoLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [selectedStationId])
 
   const localized = fogData?.localized
@@ -228,7 +253,7 @@ export default function App() {
           <select
             onChange={(e) => {
               const place = REFERENCE_LOCATIONS.find((p) => p.name === e.target.value)
-              if (place) useReferenceLocation(place)
+              if (place) applyReferenceLocation(place)
             }}
             defaultValue=""
           >
@@ -635,6 +660,24 @@ export default function App() {
             </div>
           </section>
 
+          {/* ---------------------------------------------- prediction vs observation */}
+          <section className="card" style={{ marginTop: 18 }}>
+            <h2 className="card-title">
+              📈 Prediction vs Observation
+              <span className="spacer" />
+              <span className="card-note">model probability against observed fog labels</span>
+            </h2>
+            {pvoLoading ? (
+              <Loading label="Loading historical predictions…" />
+            ) : pvo?.available ? (
+              <PredictionVsObservation data={pvo} horizon={1} />
+            ) : (
+              <div className="warn-box">
+                Prediction-vs-observation history is unavailable for this station.
+              </div>
+            )}
+          </section>
+
           {/* -------------------------------------------------- simulator */}
           <section className="card">
             <h2 className="card-title">
@@ -678,7 +721,7 @@ export default function App() {
                 <div className="s-kind">Historical</div>
                 <div className="s-name">NOAA GHCNh</div>
                 <div className="s-desc">
-                  Training dataset · 4 stations · 1944–2026 · {modelInfo ? `${modelInfo.split.train.toLocaleString()}+ observations` : ''}
+                  Training dataset · 4 stations · 1944–2026 · {modelInfo && modelInfo.split?.train ? `${modelInfo.split.train.toLocaleString()}+ observations` : ''}
                 </div>
               </div>
               <div className="source-item">
@@ -693,7 +736,7 @@ export default function App() {
                 <div className="s-name">{modelInfo?.model_version || 'fog_forecast.joblib'}</div>
                 <div className="s-desc">
                   {modelInfo
-                    ? `RandomForest · test ROC-AUC ${modelInfo.metrics['1'].test_roc_auc?.toFixed(2)} · PR-AUC ${modelInfo.metrics['1'].test_pr_auc?.toFixed(2)} · visibility excluded from features`
+                    ? `RandomForest · test ROC-AUC ${modelInfo.metrics?.['1']?.test?.roc_auc?.toFixed(2) ?? 'n/a'} · PR-AUC ${modelInfo.metrics?.['1']?.test?.pr_auc?.toFixed(2) ?? 'n/a'} · visibility excluded from features`
                     : 'saved model bundle'}
                 </div>
               </div>

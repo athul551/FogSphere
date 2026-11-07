@@ -1,8 +1,8 @@
-"""Load and clean GHCNh observations without leaking label information."""
+"""Load, validate, and clean GHCNh observations without leaking label information."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +31,33 @@ NUMERIC_COLUMNS = [
     "visibility",
 ]
 
+# Physically plausible bounds (with generous slack) used to flag impossible
+# weather readings. Values outside these ranges are reported, never silently
+# imputed into the training set.
+IMPOSSIBLE_RANGES: dict[str, tuple[float, float]] = {
+    "temperature": (-90.0, 60.0),
+    "dew_point_temperature": (-90.0, 60.0),
+    "relative_humidity": (0.0, 100.0),
+    "wind_speed": (0.0, 200.0),
+    "station_level_pressure": (100.0, 1100.0),
+    "visibility": (0.0, 5000.0),
+}
+
+# Largest acceptable gap (hours) between consecutive observations of one station.
+MAX_ACCEPTABLE_GAP_HOURS = 48
+
+# Unit assumptions for GHCNh bulk files. Visibility units are encoded in the
+# source and are not established here; wind speed/pressure conventions follow the
+# GHCNh bulk-file documentation. These are recorded, not silently assumed.
+UNIT_ASSUMPTIONS: dict[str, str] = {
+    "temperature": "celsius",
+    "dew_point_temperature": "celsius",
+    "relative_humidity": "percent",
+    "wind_speed": "m/s",
+    "station_level_pressure": "hPa",
+    "visibility": "encoded_unknown",
+}
+
 
 @dataclass(frozen=True)
 class CleaningReport:
@@ -43,6 +70,9 @@ class CleaningReport:
     invalid_coordinate_rows: int
     final_rows: int
     missing_values: dict[str, int]
+    impossible_reading_rows: int = 0
+    station_gap_reports: list = field(default_factory=list)
+    unit_assumptions: dict[str, str] = field(default_factory=dict)
 
 
 def _derive_fog_label(data: pd.DataFrame) -> pd.Series:
@@ -53,11 +83,116 @@ def _derive_fog_label(data: pd.DataFrame) -> pd.Series:
     return codes.str.contains(r"(?:^|[\s;])FG(?::|\s|$)", regex=True, na=False).astype(int)
 
 
-def load_observations(path: str | Path = DEFAULT_DATASET) -> tuple[pd.DataFrame, CleaningReport]:
-    """Read observations, derive fog labels, and remove only invalid identity rows.
+def validate_weather_frame(data: pd.DataFrame) -> dict:
+    """Run all data-quality checks and return a diagnostic report dictionary."""
 
-    Weather measurements remain missing here. Imputation belongs in the fitted model
-    pipeline so validation and test statistics cannot influence training.
+    report: dict = {
+        "original_rows": int(len(data)),
+        "final_rows": int(len(data)),
+        "missing_values": {},
+        "impossible_readings": [],
+        "duplicate_timestamps": [],
+        "station_gaps": [],
+        "units": dict(UNIT_ASSUMPTIONS),
+    }
+
+    frame = data.copy()
+
+    missing: dict[str, int] = {}
+    for column in NUMERIC_COLUMNS:
+        if column in frame.columns:
+            missing[column] = int(frame[column].isna().sum())
+    report["missing_values"] = missing
+
+    impossible_rows: list[dict] = []
+    for column, (lower, upper) in IMPOSSIBLE_RANGES.items():
+        if column not in frame.columns:
+            continue
+        invalid = frame[column].notna() & (
+            (frame[column] < lower) | (frame[column] > upper)
+        )
+        count = int(invalid.sum())
+        if count:
+            impossible_rows.extend(
+                [
+                    {
+                        "station": str(row.get("STATION", "")),
+                        "date": str(row.get("DATE", "")),
+                        "column": column,
+                        "value": None if pd.isna(row.get(column)) else float(row.get(column)),
+                        "bounds": [lower, upper],
+                    }
+                    for _, row in frame.loc[invalid].head(20).iterrows()
+                ]
+            )
+    report["impossible_readings"] = impossible_rows
+    report["impossible_reading_rows"] = len(impossible_rows)
+
+    dew_point_impossible = False
+    if "dew_point_temperature" in frame.columns and "temperature" in frame.columns:
+        dew_point_impossible = bool(
+            (
+                frame["dew_point_temperature"].notna()
+                & frame["temperature"].notna()
+                & (frame["dew_point_temperature"] > frame["temperature"])
+            ).any()
+        )
+    if dew_point_impossible:
+        impossible_rows.append(
+            {
+                "station": str(frame["STATION"].iloc[0]) if "STATION" in frame.columns else "",
+                "date": str(frame["DATE"].iloc[0]) if "DATE" in frame.columns else "",
+                "column": "dew_point_temperature",
+                "value": None,
+                "bounds": ["dew point must not exceed temperature"],
+            }
+        )
+    report["impossible_readings"] = impossible_rows
+    report["impossible_reading_rows"] = len(impossible_rows)
+
+    duplicates: list[dict] = []
+    if {"STATION", "DATE"}.issubset(frame.columns):
+        duplicated = frame[frame.duplicated(["STATION", "DATE"], keep=False)]
+        for _, row in duplicated.head(20).iterrows():
+            duplicates.append(
+                {
+                    "station": str(row.get("STATION", "")),
+                    "date": str(row.get("DATE", "")),
+                }
+            )
+    report["duplicate_timestamps"] = duplicates
+
+    gaps: list[dict] = []
+    if "STATION" in frame.columns and "DATE" in frame.columns:
+        gap_hours: dict[str, float] = {}
+        for station_id, group in frame.groupby("STATION", sort=False):
+            stamps = pd.to_datetime(group["DATE"], errors="coerce").dropna().sort_values()
+            if len(stamps) < 2:
+                continue
+            values = stamps.to_numpy(dtype="datetime64[ns]").astype("int64")
+            deltas = np.diff(values) / 3.6e12  # nanoseconds -> hours
+            worst = float(np.max(deltas)) if len(deltas) else 0.0
+            gap_hours[str(station_id)] = worst
+            if worst > MAX_ACCEPTABLE_GAP_HOURS:
+                gaps.append(
+                    {
+                        "station": str(station_id),
+                        "max_gap_hours": round(worst, 2),
+                        "observations": int(len(stamps)),
+                        "first": str(stamps.min()),
+                        "last": str(stamps.max()),
+                    }
+                )
+    report["station_gaps"] = gaps
+
+    return report
+
+
+def load_observations(path: str | Path = DEFAULT_DATASET) -> tuple[pd.DataFrame, CleaningReport]:
+    """Read observations, validate them, derive fog labels, and drop invalid rows.
+
+    Weather measurements remain missing here. Imputation belongs in the fitted
+    model pipeline so validation and test statistics cannot influence training.
     """
 
     data = pd.read_csv(path)
@@ -73,6 +208,7 @@ def load_observations(path: str | Path = DEFAULT_DATASET) -> tuple[pd.DataFrame,
         data["fog"] = _derive_fog_label(data)
     data["fog"] = pd.to_numeric(data["fog"], errors="coerce")
 
+    validation = validate_weather_frame(data)
     invalid_timestamp = data["DATE"].isna()
     invalid_coordinates = (
         data["LATITUDE"].isna()
@@ -87,6 +223,7 @@ def load_observations(path: str | Path = DEFAULT_DATASET) -> tuple[pd.DataFrame,
     data = data.sort_values(["STATION", "DATE"]).reset_index(drop=True)
     data["dew_point_depression"] = data["temperature"] - data["dew_point_temperature"]
 
+    missing_values = data.isna().sum().astype(int).to_dict()
     report = CleaningReport(
         original_rows=original_rows,
         removed_rows=original_rows - len(data),
@@ -94,7 +231,10 @@ def load_observations(path: str | Path = DEFAULT_DATASET) -> tuple[pd.DataFrame,
         invalid_timestamp_rows=int(invalid_timestamp.sum()),
         invalid_coordinate_rows=int(invalid_coordinates.sum()),
         final_rows=len(data),
-        missing_values=data.isna().sum().astype(int).to_dict(),
+        missing_values=missing_values,
+        impossible_reading_rows=int(validation.get("impossible_reading_rows", 0)),
+        station_gap_reports=list(validation.get("station_gaps", [])),
+        unit_assumptions=dict(validation.get("units") or UNIT_ASSUMPTIONS),
     )
     return data, report
 

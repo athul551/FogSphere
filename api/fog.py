@@ -11,6 +11,10 @@ Flow for a user location:
 Visibility is never a model feature (it can leak the fog label). Station
 lag features come from each station's historical record, exactly matching
 training semantics.
+
+Predictions return an explicit ``status`` of ``ok``, ``insufficient_history``,
+or ``out_of_distribution``. When history or conditions are insufficient, or the
+inputs fall outside the training distribution, no probability is produced.
 """
 
 from __future__ import annotations
@@ -31,9 +35,9 @@ from prediction.features import (
     conditions_from_provider,
     forecast_entry_to_conditions,
 )
-from prediction.predict import predict_fog
+from prediction.predict import INSUFFICIENT_HISTORY_STATUS, OK_STATUS, OUT_OF_DISTRIBUTION_STATUS, predict_fog
 from prediction.risk import data_freshness, risk_advisory, risk_level, visibility_risk_level
-from training.feature_engineering import build_forecast_dataset
+from training.feature_engineering import build_forecast_dataset, predictor_columns
 from training.preprocess import load_observations
 
 logger = logging.getLogger("api.fog")
@@ -74,27 +78,33 @@ class FogService:
 
     @property
     def horizons(self) -> list[int]:
-        return list(self.bundle["horizons"])
+        return [int(horizon) for horizon in self.bundle["horizons"]]
 
     def model_info(self) -> dict:
         bundle = self.bundle
-        metrics = {
-            str(horizon): {
-                "validation_threshold": bundle["thresholds"][horizon],
-                **{f"test_{key}": round(value, 4) if isinstance(value, float) else value
-                   for key, value in bundle["metrics"][horizon]["test"].items()},
+        horizons_payload = {}
+        for horizon in bundle["horizons"]:
+            horizons_payload[str(horizon)] = {
+                "validation": bundle["metrics"][horizon]["validation"],
+                "test": bundle["metrics"][horizon]["test"],
+                "confidence_intervals": bundle["metrics"][horizon]["confidence_intervals"],
+                "test_rows": bundle["metrics"][horizon]["test_rows"],
+                "test_fog_rows": bundle["metrics"][horizon]["test_fog_rows"],
             }
-            for horizon in bundle["horizons"]
-        }
         return {
             "model_version": bundle["model_version"],
-            "algorithm": "RandomForestClassifier (balanced class weights, median imputation)",
-            "trained_at": bundle["trained_at"],
-            "visibility_used_as_feature": bundle["visibility_used_as_feature"],
+            "algorithm": bundle.get("algorithm"),
+            "trained_at": bundle.get("trained_at"),
+            "data_timestamp": bundle.get("trained_at"),
+            "dataset_version": bundle.get("dataset_version"),
             "horizons": bundle["horizons"],
-            "thresholds": {str(k): v for k, v in bundle["thresholds"].items()},
-            "metrics": metrics,
-            "split": bundle["split"],
+            "features": bundle.get("features") or [],
+            "thresholds": {str(key): float(value) for key, value in bundle["thresholds"].items()},
+            "metrics": horizons_payload,
+            "split": bundle.get("split") or {},
+            "calibration": bundle.get("calibration") or {},
+            "visibility_used_as_feature": bundle.get("visibility_used_as_feature", False),
+            "lag_semantics": bundle.get("lag_semantics"),
         }
 
     # --------------------------------------------------------------- history
@@ -128,73 +138,56 @@ class FogService:
 
         history = self.station_history(station["station_id"])
         if history is None:
-            # No GHCNh training history for this station: build a row from live
-            # values with missing lags, which the pipeline's imputer handles.
-            row = self._row_without_history(station, conditions)
-            forecast_time = pd.Timestamp(conditions.observed_at).tz_localize(None)
-        else:
-            row, forecast_time = build_live_prediction_row(history.data, conditions)
-
-        result = predict_fog(row, station["name"], horizon, self.bundle)
+            # No GHCNh training history for this station: refuse to invent a
+            # prediction from weak inputs instead of imputing missing lags.
+            return {
+                "station": station,
+                "conditions": conditions,
+                "prediction": self._withheld_prediction(
+                    station, horizon, INSUFFICIENT_HISTORY_STATUS,
+                    f"No GHCNh training history is available for station {station.get('station_id')}.",
+                ),
+                "forecast_time": pd.Timestamp(conditions.observed_at).tz_localize(None),
+                "has_history": False,
+            }
+        row, forecast_time = build_live_prediction_row(history.data, conditions)
+        context = {
+            "station_distance_km": station.get("distance_km"),
+            "observed_at": conditions.observed_at,
+            "history_rows": int(len(history.data)),
+        }
+        result = predict_fog(row, station["name"], horizon, self.bundle, context=context)
         return {
             "station": station,
             "conditions": conditions,
             "prediction": result,
             "feature_row": row,
             "forecast_time": forecast_time,
-            "has_history": history is not None,
+            "has_history": True,
         }
 
-    def _row_without_history(self, station: dict, conditions: LiveConditions) -> pd.DataFrame:
-        """Feature row for stations absent from the training dataset.
-
-        Current-value and calendar features come from live conditions; lag
-        columns are NaN and imputed by the fitted pipeline exactly as in
-        training. Station geography comes from the GHCNh catalogue.
-        """
-
-        elevation = station.get("elevation") or 0.0
-        stamp = pd.Timestamp(conditions.observed_at).tz_localize(None)
-        base = {
-            "LATITUDE": station["latitude"],
-            "LONGITUDE": station["longitude"],
-            "ELEVATION": elevation,
-            "temperature": conditions.temperature,
-            "dew_point_temperature": conditions.dew_point,
-            "dew_point_depression": (
-                conditions.temperature - conditions.dew_point
-                if conditions.temperature is not None and conditions.dew_point is not None
-                else None
-            ),
-            "relative_humidity": conditions.relative_humidity,
-            "wind_speed": conditions.wind_speed,
-            "wind_direction": conditions.wind_direction,
-            "station_level_pressure": conditions.pressure,
-            "month": stamp.month,
-            "hour": stamp.hour,
-            "year": stamp.year,
-            "day": stamp.day,
-            "day_of_year": stamp.dayofyear,
-            "month_sin": np.sin(2 * np.pi * stamp.month / 12),
-            "month_cos": np.cos(2 * np.pi * stamp.month / 12),
-            "hour_sin": np.sin(2 * np.pi * stamp.hour / 24),
-            "hour_cos": np.cos(2 * np.pi * stamp.hour / 24),
-            "temp_dew_difference": (
-                conditions.temperature - conditions.dew_point
-                if conditions.temperature is not None and conditions.dew_point is not None
-                else None
-            ),
-            "humidity_temp": (
-                conditions.relative_humidity * conditions.temperature
-                if conditions.relative_humidity is not None and conditions.temperature is not None
-                else None
-            ),
+    def _withheld_prediction(
+        self, station: dict, horizon: int, status: str, reason: str
+    ) -> dict:
+        return {
+            "location": station.get("name"),
+            "horizon_hours": int(horizon),
+            "status": status,
+            "fog_probability": None,
+            "risk": None,
+            "predicted_fog": None,
+            "predicted_class": None,
+            "threshold": None,
+            "interpretation": f"Prediction withheld: {reason}",
+            "model_version": self.bundle.get("model_version"),
+            "data_timestamp": self.bundle.get("trained_at"),
+            "dataset_version": self.bundle.get("dataset_version"),
+            "confidence": None,
+            "station_distance_km": station.get("distance_km"),
+            "feature_freshness": {"max_lag_hours": 24, "latest_observation_age_hours": None, "status": "unknown"},
+            "insufficient_reason": reason if status == INSUFFICIENT_HISTORY_STATUS else None,
+            "ood_reason": None if status == INSUFFICIENT_HISTORY_STATUS else reason,
         }
-        frame = pd.DataFrame([base])
-        for feature in self.bundle["features"]:
-            if feature not in frame:
-                frame[feature] = np.nan
-        return frame
 
     def nearby_predictions(
         self,
@@ -208,18 +201,13 @@ class FogService:
         radius = self.settings.default_radius_km if radius_km is None else radius_km
         limit = self.settings.max_stations if limit is None else limit
         nearby = self.stations.nearby(
-            latitude, longitude,
-            radius_km=radius, limit=limit,
+            latitude, longitude, radius_km=radius, limit=limit,
             min_results=self.settings.min_stations,
         )
         if not nearby:
-            raise LookupError(
-                f"No GHCNh weather stations found within {radius:.0f} km of this location."
-            )
+            raise LookupError(f"No GHCNh weather stations found within {radius:.0f} km of this location.")
         nearest_station = nearby[0]
 
-        # Fetch live weather for all stations concurrently (bounded thread pool)
-        # so multi-station latency stays close to a single provider round-trip.
         from concurrent.futures import ThreadPoolExecutor
 
         def _fetch(station: dict) -> tuple[dict, LiveConditions | None, str, Exception | None]:
@@ -266,18 +254,33 @@ class FogService:
         }
 
     def _localized_risk(self, results: list[dict], latitude: float, longitude: float) -> dict:
-        """Inverse-distance weighting of per-station fog probabilities.
+        """Inverse-distance weighting of per-station fog probabilities."""
 
-        weight_i = 1 / (distance_i + epsilon)^p, normalized to sum to 1.
-        ``epsilon`` (km) avoids infinite weights for co-located stations and
-        ``p`` (IDW power) controls how quickly influence decays with distance.
-        """
+        usable = [
+            entry for entry in results
+            if entry["prediction"].get("status") == OK_STATUS
+            and entry["prediction"].get("fog_probability") is not None
+        ]
+        if not usable:
+            return {
+                "method": "inverse-distance weighting of station fog probabilities",
+                "fog_probability": None,
+                "risk_level": None,
+                "predicted_class": None,
+                "model_threshold": None,
+                "visibility_risk": None,
+                "visibility_risk_note": None,
+                "advisory": None,
+                "contributing_stations": [],
+                "status": "insufficient_history",
+                "note": "No nearby station had sufficient history to produce a trusted fog probability.",
+            }
 
         distances = np.array(
-            [entry["station"]["distance_km"] for entry in results], dtype=float
+            [entry["station"]["distance_km"] for entry in usable], dtype=float
         )
         probabilities = np.array(
-            [entry["prediction"]["fog_probability"] for entry in results], dtype=float
+            [entry["prediction"]["fog_probability"] for entry in usable], dtype=float
         )
         epsilon = self.settings.idw_epsilon_km
         power = self.settings.idw_power
@@ -285,7 +288,7 @@ class FogService:
         weights /= weights.sum()
         localized_probability = float(np.dot(weights, probabilities))
 
-        nearest = min(results, key=lambda entry: entry["station"]["distance_km"])
+        nearest = min(usable, key=lambda entry: entry["station"]["distance_km"])
         threshold = nearest["prediction"]["threshold"]
         level = risk_level(localized_probability)
         return {
@@ -312,7 +315,7 @@ class FogService:
                     "fog_probability": entry["prediction"]["fog_probability"],
                     "risk_level": entry["prediction"]["risk"],
                 }
-                for entry, w in zip(results, weights)
+                for entry, w in zip(usable, weights)
             ],
         }
 
@@ -324,16 +327,7 @@ class FogService:
         radius_km: float | None = None,
         horizon_hours: int = 6,
     ) -> dict:
-        """Hourly fog-risk projection for the next hours.
-
-        Two data modes, labelled explicitly in the response:
-
-        - ``forecast``: provider hourly forecast entries exist for the window;
-          each hour is predicted with weather-forecast-based features.
-        - ``current_conditions_projection``: no provider forecast available;
-          current live conditions are held constant and only calendar
-          features evolve. Labelled as a projection, never as a forecast.
-        """
+        """Hourly fog-risk projection for the next hours."""
 
         radius = self.settings.default_radius_km if radius_km is None else radius_km
         nearby = self.stations.nearby(
@@ -342,7 +336,6 @@ class FogService:
         )
         if not nearby:
             raise LookupError(f"No weather stations found within {radius:.0f} km.")
-
         station = nearby[0]
         history = self.station_history(station["station_id"])
         base_conditions, note = self.weather.latest_available(
@@ -350,7 +343,6 @@ class FogService:
         )
         if base_conditions is None:
             raise LookupError(note or "Live weather unavailable for timeline.")
-
         try:
             forecast_entries = self.weather.forecast(station["latitude"], station["longitude"])
         except Exception as error:
@@ -373,6 +365,7 @@ class FogService:
                         "risk_level": predicted["risk"],
                         "data_mode": "forecast",
                         "chance_of_fog_provider": _maybe_int(entry.get("chance_of_fog")),
+                        "status": predicted["status"],
                     }
                 )
         else:
@@ -399,6 +392,7 @@ class FogService:
                         "fog_probability": predicted["fog_probability"],
                         "risk_level": predicted["risk"],
                         "data_mode": "current_conditions_projection",
+                        "status": predicted["status"],
                     }
                 )
 
@@ -423,20 +417,53 @@ class FogService:
     def _predict_for_time(
         self, station: dict, history: StationHistory | None, conditions: LiveConditions, horizon: int
     ) -> dict:
+        context = {
+            "station_distance_km": station.get("distance_km"),
+            "observed_at": conditions.observed_at,
+            "history_rows": int(len(history.data)) if history is not None else 0,
+        }
         if history is None:
-            row = self._row_without_history(station, conditions)
-        else:
-            row, _ = build_live_prediction_row(history.data, conditions)
-        return predict_fog(row, station["name"], horizon, self.bundle)
+            return self._withheld_prediction(
+                station, horizon, INSUFFICIENT_HISTORY_STATUS,
+                f"No GHCNh training history is available for station {station.get('station_id')}.",
+            )
+        row, _ = build_live_prediction_row(history.data, conditions)
+        return predict_fog(row, station["name"], horizon, self.bundle, context=context)
 
-    def _timeline_localized(self, steps: list[dict], latitude: float, longitude: float, station: dict) -> dict:
-        peak = max(steps, key=lambda s: s["fog_probability"])
+    def prediction_history(self, station_id: str, horizon: int = 1) -> dict:
+        """Return historical prediction-vs-observation points for one station."""
+
+        history = self.station_history(station_id)
+        if history is None or history.data.empty:
+            return {
+                "station_id": station_id,
+                "horizon": int(horizon),
+                "available": False,
+                "message": f"No GHCNh training history is available for station {station_id}.",
+            }
+        target = f"fog_{horizon}h"
+        frame = history.data.dropna(subset=[target])
+        points: list[dict] = []
+        pipeline = self.bundle["models"][horizon]
+        features = self.bundle["features"]
+        for _, row in frame.iterrows():
+            probability = float(pipeline.predict_proba(pd.DataFrame([row.to_dict()], columns=features))[0][1])
+            predicted = bool(probability >= float(self.bundle["thresholds"][horizon]))
+            points.append(
+                {
+                    "date": str(row["DATE"]),
+                    "fog_probability": probability,
+                    "fog_observed": int(row[target]),
+                    "predicted_fog": predicted,
+                    "threshold": float(self.bundle["thresholds"][horizon]),
+                }
+            )
         return {
-            "peak_time": peak["time"],
-            "peak_probability": peak["fog_probability"],
-            "peak_risk_level": peak["risk_level"],
-            "nearest_station": station["name"],
-            "note": "Timeline uses the nearest station; localized map risk averages nearby stations.",
+            "station_id": station_id,
+            "horizon": int(horizon),
+            "available": True,
+            "points": points,
+            "n_points": len(points),
         }
 
     # --------------------------------------------------------------- simulator
@@ -461,28 +488,41 @@ class FogService:
             raise LookupError(note or "Live weather unavailable for simulation.")
 
         history = self.station_history(station["station_id"])
+        context = {
+            "station_distance_km": station.get("distance_km"),
+            "observed_at": conditions.observed_at,
+            "history_rows": int(len(history.data)) if history is not None else 0,
+        }
         if history is None:
-            base_row = self._row_without_history(station, conditions)
+            base = self._withheld_prediction(
+                station, 1, INSUFFICIENT_HISTORY_STATUS,
+                f"No GHCNh training history is available for station {station.get('station_id')}.",
+            )
         else:
-            base_row, _ = build_live_prediction_row(history.data, conditions)
+            base_frame, _ = build_live_prediction_row(history.data, conditions)
+            base = predict_fog(base_frame, station["name"], 1, self.bundle, context=context)
 
-        original = predict_fog(base_row, station["name"], 1, self.bundle)
-        simulated_row = apply_overrides(base_row, overrides)
-        simulated = predict_fog(simulated_row, station["name"], 1, self.bundle)
+        if base.get("status") != OK_STATUS:
+            return {
+                "station": {k: v for k, v in station.items()},
+                "original": {"fog_probability": None, "risk_level": None, "status": base.get("status")},
+                "simulated": {"fog_probability": None, "risk_level": None, "status": base.get("status")},
+                "overrides_applied": overrides,
+                "note": "Simulation only — the production model is not altered.",
+                "weather_note": note,
+                "status": base.get("status"),
+            }
 
+        simulated_frame = apply_overrides(build_live_prediction_row(history.data, conditions)[0], overrides)
+        simulated = predict_fog(simulated_frame, station["name"], 1, self.bundle, context=context)
         return {
             "station": {k: v for k, v in station.items()},
-            "original": {
-                "fog_probability": original["fog_probability"],
-                "risk_level": original["risk"],
-            },
-            "simulated": {
-                "fog_probability": simulated["fog_probability"],
-                "risk_level": simulated["risk"],
-            },
+            "original": {"fog_probability": base["fog_probability"], "risk_level": base["risk"], "status": base["status"]},
+            "simulated": {"fog_probability": simulated["fog_probability"], "risk_level": simulated["risk"], "status": simulated["status"]},
             "overrides_applied": overrides,
             "note": "Simulation only — the production model is not altered.",
             "weather_note": note,
+            "status": "ok" if simulated["status"] == OK_STATUS else simulated["status"],
         }
 
     # ----------------------------------------------------------- explainability
@@ -523,8 +563,7 @@ class FogService:
             "top_features": {
                 feature: round(float(value), 4)
                 for feature, value in sorted(
-                    ((f, v) for f, v in importance.items()),
-                    key=lambda pair: pair[1], reverse=True,
+                    ((f, v) for f, v in importance.items()), key=lambda pair: pair[1], reverse=True,
                 )[:12]
             },
             "explanation": (

@@ -54,6 +54,8 @@ export const api = {
   historicalStation: (stationId) => request(`/historical/station/${stationId}`),
   historicalCompare: (lat, lon) => request(`/historical/compare?lat=${lat}&lon=${lon}`),
   historicalStations: () => request('/historical/stations'),
+  historicalPredictionVsObservation: (stationId, horizon = 1) =>
+    request(`/historical/prediction-vs-observation?station_id=${stationId}&horizon=${horizon}`),
 }
 
 export default api

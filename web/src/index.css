@@ -279,3 +279,7 @@ input[type='range'] { width: 100%; accent-color: var(--accent); }
   min-height: 320px; gap: 12px; color: var(--text-dim); text-align: center; padding: 30px;
 }
 .empty-state .icon { font-size: 44px; opacity: 0.7; }
+
+/* ---------------------------------------------------------- pvo chart */
+.pvo-chart { width: 100%; height: auto; display: block; }
+.pvo-chart text { font-family: inherit; }
