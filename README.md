@@ -208,6 +208,16 @@ During cleaning the pipeline checks for missing values, impossible readings
 station gaps, and unit assumptions. The cleaning report is saved in the bundle
 under `cleaning_report`.
 
+### Fog label definition
+
+When the CSV does not already contain a `fog` column, the loader concatenates
+the six GHCNh present-weather fields (`pres_wx_MW1`–`MW3` and `pres_wx_AU1`–`AU3`)
+and labels a row as fog (`1`) only when a field contains the standalone token
+`FG` or the token begins a colon-qualified value such as `FG:...`. Matching is
+case-insensitive and accepts whitespace/semicolon token boundaries. All other
+rows are labeled no fog (`0`). This is a code-derived present-weather label,
+not a visibility threshold; missing code fields cannot produce a dataset.
+
 ## Limitations
 
 - The source data has large gaps and visibility encodings whose units are not

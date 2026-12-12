@@ -72,6 +72,24 @@ class LeakageTests(unittest.TestCase):
         self.assertEqual(row["temperature_lag_3h"], 2)
         self.assertTrue(pd.isna(row["temperature_lag_6h"]))
 
+    def test_mutating_future_data_cannot_change_past_features(self):
+        source = self.data.drop(
+            columns=["fog_1h", "fog_3h", "fog_6h"]
+        ).copy()
+        changed = source.copy()
+        future_index = changed.index[
+            (changed["STATION"] == "A") & (changed["DATE"] > pd.Timestamp("2024-01-05"))
+        ]
+        changed.loc[future_index, "temperature"] = -40_000
+        original_features = build_forecast_dataset(source)
+        changed_features = build_forecast_dataset(changed)
+        past = original_features["DATE"] <= pd.Timestamp("2024-01-05")
+        columns = predictor_columns()
+        pd.testing.assert_frame_equal(
+            original_features.loc[past, columns].reset_index(drop=True),
+            changed_features.loc[past, columns].reset_index(drop=True),
+        )
+
     def test_chronological_split_has_no_leakage(self):
         frame = self.data.copy()
         config = TrainingConfig(
@@ -79,19 +97,18 @@ class LeakageTests(unittest.TestCase):
             horizons=(1,),
             train_start=date(2024, 1, 1),
             train_end=date(2024, 1, 1),
-            validation_start=date(2024, 1, 2),
+            validation_start=date(2024, 1, 3),
             validation_end=date(2024, 1, 3),
-            test_start=date(2024, 1, 4),
+            test_start=date(2024, 1, 5),
             test_end=date(2024, 1, 8),
         )
         splits = split_frame(frame, config)
+        self.assertFalse((splits["validation"]["DATE"] == pd.Timestamp("2024-01-02")).any())
+        self.assertFalse((splits["test"]["DATE"] == pd.Timestamp("2024-01-04")).any())
         train_end = splits["train"]["DATE"].max()
-        validation_start = splits["validation"]["DATE"].min()
-        test_start = splits["test"]["DATE"].min()
-        self.assertLessEqual(train_end, validation_start)
-        self.assertLessEqual(validation_start, splits["test"]["DATE"].max())
-        self.assertTrue(train_end <= splits["validation"]["DATE"].min())
-        self.assertTrue(splits["validation"]["DATE"].max() < splits["test"]["DATE"].min())
+        self.assertEqual(train_end, pd.Timestamp("2024-01-01"))
+        self.assertTrue((splits["validation"]["DATE"].dt.date == date(2024, 1, 3)).all())
+        self.assertTrue((splits["test"]["DATE"].dt.date >= date(2024, 1, 5)).all())
 
 
 if __name__ == "__main__":

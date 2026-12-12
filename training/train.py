@@ -14,6 +14,7 @@ The pipeline is deliberately reproducible:
 from __future__ import annotations
 
 import argparse
+import hashlib
 from datetime import date
 from pathlib import Path
 
@@ -47,19 +48,31 @@ def _date_bound(value) -> date:
 
 
 def split_frame(frame: pd.DataFrame, config: TrainingConfig) -> dict[str, pd.DataFrame]:
-    """Chronological train/validation/test split defined by explicit dates."""
+    """Split on the configured inclusive date windows; gaps are intentionally unused."""
 
     stamps = pd.to_datetime(frame["DATE"], errors="coerce")
-    train = frame[(stamps >= pd.Timestamp(_date_bound(config.train_start))) & (stamps <= pd.Timestamp(_date_bound(config.train_end)))].copy()
+    train = frame[
+        (stamps >= pd.Timestamp(_date_bound(config.train_start)))
+        & (stamps <= pd.Timestamp(_date_bound(config.train_end)))
+    ].copy()
     validation = frame[
-        (stamps > pd.Timestamp(_date_bound(config.train_end)))
+        (stamps >= pd.Timestamp(_date_bound(config.validation_start)))
         & (stamps <= pd.Timestamp(_date_bound(config.validation_end)))
     ].copy()
     test = frame[
-        (stamps > pd.Timestamp(_date_bound(config.validation_end)))
+        (stamps >= pd.Timestamp(_date_bound(config.test_start)))
         & (stamps <= pd.Timestamp(_date_bound(config.test_end)))
     ].copy()
     return {"train": train, "validation": validation, "test": test}
+
+
+def _dataset_fingerprint(path: str | Path) -> str:
+    """Return a stable SHA-256 of the exact dataset bytes used in this run."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _imputer() -> SimpleImputer:
@@ -67,13 +80,13 @@ def _imputer() -> SimpleImputer:
 
 
 def _candidate_pipelines() -> list[dict]:
-    """Candidate models to compare; calibrated ensemble is preferred when available."""
+    """Candidate models to compare; tree boosters are included when installed."""
 
     rf = RandomForestClassifier(
         n_estimators=250, max_depth=16, min_samples_leaf=2, class_weight="balanced",
         random_state=42, n_jobs=-1,
     )
-    return [
+    candidates = [
         {
             "name": "random_forest_calibrated",
             "pipeline": Pipeline([("imputer", _imputer()), ("model", CalibratedClassifierCV(rf, method="sigmoid", cv=3))]),
@@ -95,7 +108,50 @@ def _candidate_pipelines() -> list[dict]:
                 ("model", LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)),
             ]),
         },
+        {
+            "name": "logistic_regression_calibrated",
+            "pipeline": Pipeline([
+                ("imputer", _imputer()),
+                ("model", CalibratedClassifierCV(
+                    LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42),
+                    method="sigmoid",
+                    cv=3,
+                )),
+            ]),
+        },
     ]
+    try:
+        from xgboost import XGBClassifier
+
+        candidates.append({
+            "name": "xgboost_balanced",
+            "pipeline": Pipeline([
+                ("imputer", _imputer()),
+                ("model", XGBClassifier(
+                    n_estimators=250, max_depth=5, learning_rate=0.05,
+                    subsample=0.8, colsample_bytree=0.8, scale_pos_weight=49,
+                    eval_metric="logloss", random_state=42, n_jobs=-1,
+                )),
+            ]),
+        })
+    except ImportError:
+        pass
+    try:
+        from lightgbm import LGBMClassifier
+
+        candidates.append({
+            "name": "lightgbm_balanced",
+            "pipeline": Pipeline([
+                ("imputer", _imputer()),
+                ("model", LGBMClassifier(
+                    n_estimators=250, class_weight="balanced",
+                    random_state=42, verbosity=-1,
+                )),
+            ]),
+        })
+    except ImportError:
+        pass
+    return candidates
 
 
 def _train(pipeline: Pipeline, train_rows: pd.DataFrame, target: str, features: list[str]) -> Pipeline:
@@ -125,6 +181,7 @@ def train_model(
     forecast_data = build_forecast_dataset(observations)
     features = predictor_columns()
     stations = list(cfg.station_ids())
+    horizons = cfg.horizon_values()
 
     forecast_data = forecast_data.loc[forecast_data["STATION"].isin(stations)].copy()
     if forecast_data.empty:
@@ -138,7 +195,7 @@ def train_model(
     candidate_log: list[dict] = []
     best_by_horizon: dict[int, dict] = {}
 
-    for horizon in cfg.horizons:
+    for horizon in horizons:
         target = f"fog_{horizon}h"
         train_h = train_rows.dropna(subset=[target])
         validation_h = validation_rows.dropna(subset=[target])
@@ -201,7 +258,7 @@ def train_model(
         )
 
     training_context: dict = {"feature_ranges": {}, "stations": []}
-    horizon0 = min(cfg.horizons)
+    horizon0 = min(horizons)
     sample = train_rows.dropna(subset=[f"fog_{horizon0}h"])
     for column in features:
         if column not in sample.columns:
@@ -224,7 +281,7 @@ def train_model(
     bundle = {
         "model_version": cfg.model_version,
         "algorithm": best_by_horizon[horizon0]["name"],
-        "horizons": [int(horizon) for horizon in cfg.horizons],
+        "horizons": [int(horizon) for horizon in horizons],
         "features": list(features),
         "models": models,
         "thresholds": {int(horizon): float(thresholds[horizon]) for horizon in thresholds},
@@ -238,20 +295,25 @@ def train_model(
         "cleaning_report": cleaning_report.__dict__,
         "dataset_version": cfg.dataset_version,
         "dataset_path": str(dataset_path),
+        "dataset_sha256": _dataset_fingerprint(dataset_path),
         "trained_at": date.today().isoformat(),
         "model_family": "gradient_boosting_or_forest",
         "visibility_used_as_feature": False,
         "lag_semantics": "previous observations within station; source data is irregular",
-        "calibration": _calibration_info(models[min(cfg.horizons)]),
+        "calibration": _calibration_info(models[min(horizons)]),
         "training_context": training_context,
         "candidates": candidate_log,
         "config": {
             "stations": list(stations),
-            "horizons": [int(horizon) for horizon in cfg.horizons],
+            "horizons": [int(horizon) for horizon in horizons],
             "split": {key: [str(value[0]), str(value[1])] for key, value in split_bounds(cfg).items()},
             "thresholds": [float(value) for value in cfg.thresholds],
             "dataset_version": cfg.dataset_version,
             "model_version": cfg.model_version,
+            "random_state": cfg.random_state,
+            "ci_method": cfg.ci_method,
+            "ci_samples": cfg.ci_samples,
+            "ci_confidence_level": cfg.ci_confidence_level,
         },
     }
     output_path = Path(model_path)
