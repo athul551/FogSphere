@@ -15,15 +15,14 @@ parsing prose.
 
 from __future__ import annotations
 
-from datetime import date
 from pathlib import Path
-from typing import Any
 
 import joblib
 import numpy as np
 import pandas as pd
 
 from prediction.features import haversine_km
+from prediction.model_compat import validate_model_compatibility
 from prediction.risk import risk_level
 
 try:
@@ -48,7 +47,9 @@ CORE_CONDITION_COLUMNS = (
 def load_model(path: str | Path = "model/fog_forecast.joblib") -> dict:
     """Load a saved fog model bundle."""
 
-    return joblib.load(path)
+    bundle = joblib.load(path)
+    validate_model_compatibility(bundle)
+    return bundle
 
 
 def _max_lag() -> int:
@@ -101,6 +102,8 @@ def _feature_freshness(context: dict | None) -> dict:
         latest_age_hours = float((pd.Timestamp.now() - stamp).total_seconds() / 3600.0)
         status = "fresh" if latest_age_hours <= 24 else "stale"
     return {
+        "max_lag_observations": int(max_lag),
+        # Legacy alias retained for API clients; lags count rows, not hours.
         "max_lag_hours": int(max_lag),
         "latest_observation_age_hours": round(float(latest_age_hours), 2) if latest_age_hours is not None else None,
         "status": status,
@@ -153,16 +156,6 @@ def _out_of_distribution(row: dict, model_bundle: dict) -> str | None:
     return None
 
 
-def _calibrated_confidence(pipeline, rows: pd.DataFrame, features: list[str]) -> float:
-    estimator = pipeline.named_steps.get("model") if hasattr(pipeline, "named_steps") else pipeline
-    calibrators = getattr(estimator, "calibrated_classifiers_", None)
-    if not calibrators:
-        probabilities = pipeline.predict_proba(rows[features])[:, 1]
-        return float(np.mean([float(value) for value in probabilities])) if len(probabilities) else 0.0
-    fold_probabilities = [float(np.mean(estimator.predict_proba(rows[features])[:, 1])) for estimator in calibrators]
-    return float(np.mean(fold_probabilities)) if fold_probabilities else 0.0
-
-
 def predict_fog(
     weather_data: pd.DataFrame,
     location: str,
@@ -198,14 +191,24 @@ def predict_fog(
             pipeline = model_bundle["models"][horizon]
             probabilities = pipeline.predict_proba(weather_data[features])[:, 1]
             probability = float(probabilities[0])
-            confidence = _calibrated_confidence(pipeline, weather_data, features)
+            confidence = max(probability, 1.0 - probability)
             threshold = float(model_bundle["thresholds"][int(horizon)])
             risk = risk_level(probability)
             predicted_fog = bool(probability >= threshold)
 
+    observation_timestamp = context.get("observed_at")
+    if hasattr(observation_timestamp, "isoformat"):
+        observation_timestamp = observation_timestamp.isoformat()
     return {
         "location": location,
+        "horizon_observations": int(horizon),
+        # Kept temporarily for clients using the older response schema; this is
+        # not elapsed wall-clock time (see horizon_semantics).
         "horizon_hours": int(horizon),
+        "horizon_semantics": model_bundle.get(
+            "target_semantics",
+            "Horizon N is the Nth subsequent station observation, not N elapsed wall-clock hours.",
+        ),
         "status": status,
         "fog_probability": float(probability) if probability is not None else None,
         "risk": risk,
@@ -218,8 +221,10 @@ def predict_fog(
             else f"Prediction withheld: {insufficient_reason or 'insufficient history'}"
         ),
         "model_version": model_bundle.get("model_version"),
-        "data_timestamp": model_bundle.get("trained_at"),
+        "data_timestamp": observation_timestamp or model_bundle.get("trained_at"),
+        "model_trained_at": model_bundle.get("trained_at"),
         "dataset_version": model_bundle.get("dataset_version"),
+        "sklearn_version": model_bundle.get("sklearn_version"),
         "confidence": float(confidence) if confidence is not None else None,
         "station_distance_km": context.get("station_distance_km"),
         "feature_freshness": _feature_freshness(context),

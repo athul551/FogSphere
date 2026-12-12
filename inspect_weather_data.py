@@ -32,5 +32,5 @@ for filename in files:
         print("\nFirst rows:")
         print(df.head(2).to_string())
 
-    except Exception as e:
+    except (OSError, pd.errors.ParserError, UnicodeDecodeError) as e:
         print("ERROR:", e)

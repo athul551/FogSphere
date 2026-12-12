@@ -7,12 +7,9 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from api.config import Settings
-from api.fog import FogService
 from api.stations import Station, StationStore
 from prediction.features import (
     apply_overrides,
-    build_live_prediction_row,
-    compute_dew_point,
     conditions_from_provider,
     haversine_km,
 )

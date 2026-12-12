@@ -7,9 +7,12 @@ import json
 
 import joblib
 
+from prediction.model_compat import validate_model_compatibility
+
 
 def evaluate_model(model_path: str = "model/fog_forecast.joblib") -> dict:
     bundle = joblib.load(model_path)
+    validate_model_compatibility(bundle)
     report = {
         "model_version": bundle["model_version"],
         "dataset_path": bundle["dataset_path"],

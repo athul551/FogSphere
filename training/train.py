@@ -19,23 +19,24 @@ from datetime import date
 from pathlib import Path
 
 import joblib
-import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score
+from sklearn.metrics import average_precision_score, brier_score_loss
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 try:
     from training.config import TrainingConfig, load_training_config, split_bounds
-    from training.feature_engineering import HORIZONS, build_forecast_dataset, predictor_columns
+    from training.feature_engineering import build_forecast_dataset, predictor_columns
     from training.metrics import choose_threshold, confidence_intervals, evaluate_metrics
     from training.preprocess import DEFAULT_DATASET, load_observations
 except ModuleNotFoundError:
     from config import TrainingConfig, load_training_config, split_bounds
-    from feature_engineering import HORIZONS, build_forecast_dataset, predictor_columns
+    from feature_engineering import build_forecast_dataset, predictor_columns
     from metrics import choose_threshold, confidence_intervals, evaluate_metrics
     from preprocess import DEFAULT_DATASET, load_observations
 
@@ -50,20 +51,34 @@ def _date_bound(value) -> date:
 def split_frame(frame: pd.DataFrame, config: TrainingConfig) -> dict[str, pd.DataFrame]:
     """Split on the configured inclusive date windows; gaps are intentionally unused."""
 
-    stamps = pd.to_datetime(frame["DATE"], errors="coerce")
+    bounds = split_bounds(config)
+    ordered = [bounds[key] for key in ("train", "validation", "test")]
+    if any(start > end for start, end in ordered):
+        raise ValueError("Each training split start date must be on or before its end date")
+    if not (ordered[0][1] < ordered[1][0] and ordered[1][1] < ordered[2][0]):
+        raise ValueError("Train, validation, and test date windows must be chronological and non-overlapping")
+    stamps = pd.to_datetime(frame["DATE"], errors="coerce").dt.date
     train = frame[
-        (stamps >= pd.Timestamp(_date_bound(config.train_start)))
-        & (stamps <= pd.Timestamp(_date_bound(config.train_end)))
+        (stamps >= _date_bound(config.train_start))
+        & (stamps <= _date_bound(config.train_end))
     ].copy()
     validation = frame[
-        (stamps >= pd.Timestamp(_date_bound(config.validation_start)))
-        & (stamps <= pd.Timestamp(_date_bound(config.validation_end)))
+        (stamps >= _date_bound(config.validation_start))
+        & (stamps <= _date_bound(config.validation_end))
     ].copy()
     test = frame[
-        (stamps >= pd.Timestamp(_date_bound(config.test_start)))
-        & (stamps <= pd.Timestamp(_date_bound(config.test_end)))
+        (stamps >= _date_bound(config.test_start))
+        & (stamps <= _date_bound(config.test_end))
     ].copy()
     return {"train": train, "validation": validation, "test": test}
+
+
+def _split_target_rows(rows: pd.DataFrame, horizon: int, end_date: date) -> pd.DataFrame:
+    """Exclude examples whose future label lies beyond that split's end boundary."""
+
+    target = f"fog_{horizon}h"
+    target_date = pd.to_datetime(rows[f"{target}_target_date"], errors="coerce").dt.date
+    return rows.loc[rows[target].notna() & (target_date <= end_date)].copy()
 
 
 def _dataset_fingerprint(path: str | Path) -> str:
@@ -79,17 +94,22 @@ def _imputer() -> SimpleImputer:
     return SimpleImputer(strategy="median", add_indicator=True)
 
 
-def _candidate_pipelines() -> list[dict]:
+def _candidate_pipelines(random_state: int = 42) -> list[dict]:
     """Candidate models to compare; tree boosters are included when installed."""
 
     rf = RandomForestClassifier(
         n_estimators=250, max_depth=16, min_samples_leaf=2, class_weight="balanced",
-        random_state=42, n_jobs=-1,
+        random_state=random_state, n_jobs=-1,
     )
     candidates = [
         {
             "name": "random_forest_calibrated",
-            "pipeline": Pipeline([("imputer", _imputer()), ("model", CalibratedClassifierCV(rf, method="sigmoid", cv=3))]),
+            "pipeline": Pipeline([
+                ("imputer", _imputer()),
+                ("model", CalibratedClassifierCV(
+                    rf, method="sigmoid", cv=3, ensemble=False
+                )),
+            ]),
         },
         {
             "name": "random_forest_balanced",
@@ -97,7 +117,7 @@ def _candidate_pipelines() -> list[dict]:
                 ("imputer", _imputer()),
                 ("model", RandomForestClassifier(
                     n_estimators=250, max_depth=16, min_samples_leaf=2, class_weight="balanced",
-                    random_state=42, n_jobs=-1,
+                    random_state=random_state, n_jobs=-1,
                 )),
             ]),
         },
@@ -105,17 +125,20 @@ def _candidate_pipelines() -> list[dict]:
             "name": "logistic_regression_balanced",
             "pipeline": Pipeline([
                 ("imputer", _imputer()),
-                ("model", LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)),
+                ("scale", StandardScaler()),
+                ("model", LogisticRegression(max_iter=5000, class_weight="balanced", random_state=random_state)),
             ]),
         },
         {
             "name": "logistic_regression_calibrated",
             "pipeline": Pipeline([
                 ("imputer", _imputer()),
+                ("scale", StandardScaler()),
                 ("model", CalibratedClassifierCV(
-                    LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42),
+                    LogisticRegression(max_iter=5000, class_weight="balanced", random_state=random_state),
                     method="sigmoid",
                     cv=3,
+                    ensemble=False,
                 )),
             ]),
         },
@@ -127,10 +150,15 @@ def _candidate_pipelines() -> list[dict]:
             "name": "xgboost_balanced",
             "pipeline": Pipeline([
                 ("imputer", _imputer()),
-                ("model", XGBClassifier(
-                    n_estimators=250, max_depth=5, learning_rate=0.05,
-                    subsample=0.8, colsample_bytree=0.8, scale_pos_weight=49,
-                    eval_metric="logloss", random_state=42, n_jobs=-1,
+                ("model", CalibratedClassifierCV(
+                    XGBClassifier(
+                        n_estimators=250, max_depth=5, learning_rate=0.05,
+                        subsample=0.8, colsample_bytree=0.8, scale_pos_weight=49,
+                        eval_metric="logloss", random_state=random_state, n_jobs=-1,
+                    ),
+                    method="sigmoid",
+                    cv=3,
+                    ensemble=False,
                 )),
             ]),
         })
@@ -143,9 +171,14 @@ def _candidate_pipelines() -> list[dict]:
             "name": "lightgbm_balanced",
             "pipeline": Pipeline([
                 ("imputer", _imputer()),
-                ("model", LGBMClassifier(
-                    n_estimators=250, class_weight="balanced",
-                    random_state=42, verbosity=-1,
+                ("model", CalibratedClassifierCV(
+                    LGBMClassifier(
+                        n_estimators=250, class_weight="balanced",
+                        random_state=random_state, verbosity=-1,
+                    ),
+                    method="sigmoid",
+                    cv=3,
+                    ensemble=False,
                 )),
             ]),
         })
@@ -178,10 +211,12 @@ def train_model(
 
     cfg = config or load_training_config()
     observations, cleaning_report = load_observations(dataset_path)
-    forecast_data = build_forecast_dataset(observations)
-    features = predictor_columns()
     stations = list(cfg.station_ids())
     horizons = cfg.horizon_values()
+    if not horizons or any(horizon <= 0 for horizon in horizons) or len(set(horizons)) != len(horizons):
+        raise ValueError("Forecast horizons must be unique positive integers")
+    forecast_data = build_forecast_dataset(observations, horizons=horizons)
+    features = predictor_columns()
 
     forecast_data = forecast_data.loc[forecast_data["STATION"].isin(stations)].copy()
     if forecast_data.empty:
@@ -197,20 +232,24 @@ def train_model(
 
     for horizon in horizons:
         target = f"fog_{horizon}h"
-        train_h = train_rows.dropna(subset=[target])
-        validation_h = validation_rows.dropna(subset=[target])
-        test_h = test_rows.dropna(subset=[target])
+        train_h = _split_target_rows(train_rows, horizon, _date_bound(cfg.train_end))
+        validation_h = _split_target_rows(
+            validation_rows, horizon, _date_bound(cfg.validation_end)
+        )
+        test_h = _split_target_rows(test_rows, horizon, _date_bound(cfg.test_end))
         if train_h[target].nunique() < 2 or validation_h[target].nunique() < 2:
             raise ValueError(f"Horizon {horizon}h target needs both classes in train/validation")
 
         best: dict | None = None
-        for candidate in _candidate_pipelines():
+        for candidate in _candidate_pipelines(cfg.random_state):
             pipeline = _train(candidate["pipeline"], train_h, target, features)
             probabilities = _probabilities(pipeline, validation_h, features)
             choice = choose_threshold(validation_h[target].astype(int).tolist(), probabilities, cfg.thresholds)
             candidate_record = {
                 "name": candidate["name"],
+                "horizon": int(horizon),
                 "pipeline": pipeline,
+                "calibration": _calibration_info(pipeline),
                 "threshold": choice["threshold"],
                 "validation_f1": choice["f1"],
                 "validation_pr_auc": float(
@@ -224,10 +263,21 @@ def train_model(
                     "pr_auc": float(
                         average_precision_score(validation_h[target].astype(int).tolist(), probabilities)
                     ),
+                    "brier_score": float(
+                        brier_score_loss(validation_h[target].astype(int).tolist(), probabilities)
+                    ),
                 },
             }
             candidate_log.append({k: v for k, v in candidate_record.items() if k != "pipeline"})
-            if best is None or candidate_record["validation_f1"] > best["validation_f1"]:
+            if cfg.require_calibration and not candidate_record["calibration"]["calibrated"]:
+                continue
+            if best is None or (
+                candidate_record["validation_pr_auc"],
+                candidate_record["validation_f1"],
+            ) > (
+                best["validation_pr_auc"],
+                best["validation_f1"],
+            ):
                 best = candidate_record
 
         assert best is not None
@@ -243,6 +293,8 @@ def train_model(
         )
         models[horizon] = pipeline
         metrics[horizon] = {
+            "algorithm": best["name"],
+            "calibration": _calibration_info(pipeline),
             "validation": best["validation_metrics"],
             "test": test_metrics,
             "confidence_intervals": intervals,
@@ -259,7 +311,9 @@ def train_model(
 
     training_context: dict = {"feature_ranges": {}, "stations": []}
     horizon0 = min(horizons)
-    sample = train_rows.dropna(subset=[f"fog_{horizon0}h"])
+    sample = _split_target_rows(
+        train_rows, horizon0, _date_bound(cfg.train_end)
+    )
     for column in features:
         if column not in sample.columns:
             continue
@@ -280,6 +334,7 @@ def train_model(
 
     bundle = {
         "model_version": cfg.model_version,
+        "sklearn_version": sklearn.__version__,
         "algorithm": best_by_horizon[horizon0]["name"],
         "horizons": [int(horizon) for horizon in horizons],
         "features": list(features),
@@ -300,7 +355,18 @@ def train_model(
         "model_family": "gradient_boosting_or_forest",
         "visibility_used_as_feature": False,
         "lag_semantics": "previous observations within station; source data is irregular",
-        "calibration": _calibration_info(models[min(horizons)]),
+        "target_semantics": (
+            "Horizon N is the Nth subsequent observation at the same station, "
+            "not N elapsed wall-clock hours; source observations are irregular."
+        ),
+        "candidate_selection": "validation PR-AUC, then validation F1",
+        "calibration": {
+            **_calibration_info(models[min(horizons)]),
+            "by_horizon": {
+                str(horizon): _calibration_info(models[horizon])
+                for horizon in horizons
+            },
+        },
         "training_context": training_context,
         "candidates": candidate_log,
         "config": {
@@ -311,6 +377,7 @@ def train_model(
             "dataset_version": cfg.dataset_version,
             "model_version": cfg.model_version,
             "random_state": cfg.random_state,
+            "require_calibration": cfg.require_calibration,
             "ci_method": cfg.ci_method,
             "ci_samples": cfg.ci_samples,
             "ci_confidence_level": cfg.ci_confidence_level,

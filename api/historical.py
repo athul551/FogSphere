@@ -8,12 +8,9 @@ timestamp), never from the live weather provider.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
 
 import pandas as pd
 
-from training.feature_engineering import build_forecast_dataset
-from training.preprocess import load_observations
 
 
 @dataclass

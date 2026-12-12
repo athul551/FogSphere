@@ -105,7 +105,7 @@ def main():
 
             datasets.append(df)
 
-        except Exception as e:
+        except (OSError, pd.errors.ParserError, ValueError, KeyError) as e:
 
             print(
                 f"Error processing {filename}: {e}"

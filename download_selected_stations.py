@@ -126,7 +126,7 @@ def download_station(station_id, name):
 
         return True
 
-    except Exception as e:
+    except (requests.RequestException, OSError) as e:
 
         print("\n❌ Error:", e)
 

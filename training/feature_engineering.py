@@ -26,7 +26,10 @@ TREND_COLUMNS = {
 HORIZONS = (1, 3, 6)
 
 
-def build_forecast_dataset(data: pd.DataFrame) -> pd.DataFrame:
+def build_forecast_dataset(
+    data: pd.DataFrame,
+    horizons: tuple[int, ...] = HORIZONS,
+) -> pd.DataFrame:
     """Build station-isolated features and next-observation forecast targets.
 
     The source contains gaps and is not hourly for every station. Therefore lag N
@@ -47,8 +50,9 @@ def build_forecast_dataset(data: pd.DataFrame) -> pd.DataFrame:
     for column, lags in TREND_COLUMNS.items():
         for lag in lags:
             result[f"{column}_change_{lag}h"] = result[column] - result[f"{column}_lag_{lag}h"]
-    for horizon in HORIZONS:
+    for horizon in horizons:
         result[f"fog_{horizon}h"] = grouped["fog"].shift(-horizon)
+        result[f"fog_{horizon}h_target_date"] = grouped["DATE"].shift(-horizon)
     return result.reset_index(drop=True)
 
 

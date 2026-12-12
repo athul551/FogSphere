@@ -22,14 +22,12 @@ Run from the repository root:
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Literal
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Path, Query, Request, Security
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -46,7 +44,6 @@ from prediction.risk import (
     RISK_DISCLAIMER,
     age_text,
     data_freshness,
-    parse_timestamp,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -667,7 +664,6 @@ def historical_prediction_vs_observation(
 # --------------------------------------------------------------------------
 
 from fastapi.staticfiles import StaticFiles  # noqa: E402
-from pathlib import Path as _Path  # noqa: E402
 
 _WEB_DIST = settings.project_root / "web" / "dist"
 if _WEB_DIST.is_dir():

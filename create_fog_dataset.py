@@ -1,5 +1,4 @@
 import pandas as pd
-import numpy as np
 
 INPUT_FILE = "data/processed/weather_dataset.csv"
 OUTPUT_FILE = "data/processed/fog_training.csv"

@@ -6,32 +6,29 @@ come from the shared ``prediction`` package so this dashboard and the FastAPI
 service stay consistent.
 """
 
-from pathlib import Path
-import sys
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
 import joblib
+import pickle
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+from pathlib import Path
 
 from prediction.features import (
     LiveConditions,
     build_live_prediction_row,
     compass,
-    compute_dew_point,
     summarize_conditions,
 )
 from prediction.predict import predict_fog
-from prediction.risk import RISK_DISCLAIMER, age_text, data_freshness, risk_advisory, risk_color, risk_level
+from prediction.risk import RISK_DISCLAIMER, age_text, data_freshness, risk_advisory
+from prediction.model_compat import ModelCompatibilityError, validate_model_compatibility
 from training.feature_engineering import build_forecast_dataset
 from training.preprocess import load_observations
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 DATA_PATH = PROJECT_ROOT / "data" / "processed" / "weather_dataset.csv"
 MODEL_PATH = PROJECT_ROOT / "model" / "fog_forecast.joblib"
@@ -228,7 +225,9 @@ def load_data() -> pd.DataFrame:
 
 @st.cache_resource
 def load_bundle() -> dict:
-    return joblib.load(MODEL_PATH)
+    bundle = joblib.load(MODEL_PATH)
+    validate_model_compatibility(bundle)
+    return bundle
 
 
 def select_reference_observation(
@@ -368,7 +367,8 @@ st.markdown(CSS, unsafe_allow_html=True)
 try:
     data = load_data()
     bundle = load_bundle()
-except Exception as error:
+except (OSError, EOFError, ValueError, KeyError, ImportError, AttributeError,
+        pickle.UnpicklingError, ModelCompatibilityError) as error:
     st.error(f"Dashboard data is unavailable: {error}")
     st.stop()
 
@@ -464,7 +464,8 @@ wind_speed = row["wind_speed"].iloc[0]
 wind_dir = compass(row["wind_direction"].iloc[0])
 elevation = row["ELEVATION"].iloc[0]
 
-fmt = lambda value: "—" if pd.isna(value) else f"{value:g}"
+def fmt(value):
+    return "—" if pd.isna(value) else f"{value:g}"
 weather_row1 = st.columns(3)
 weather_row1[0].markdown(metric_box("🌡 Temperature", f"{fmt(temp)}°C", "air temperature", small=True), unsafe_allow_html=True)
 weather_row1[1].markdown(metric_box("💧 Humidity", f"{fmt(humidity)}%", "relative humidity", small=True), unsafe_allow_html=True)

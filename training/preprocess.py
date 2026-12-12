@@ -35,12 +35,13 @@ NUMERIC_COLUMNS = [
 # weather readings. Values outside these ranges are reported, never silently
 # imputed into the training set.
 IMPOSSIBLE_RANGES: dict[str, tuple[float, float]] = {
+    "ELEVATION": (-500.0, 9000.0),
     "temperature": (-90.0, 60.0),
     "dew_point_temperature": (-90.0, 60.0),
     "relative_humidity": (0.0, 100.0),
     "wind_speed": (0.0, 200.0),
+    "wind_direction": (0.0, 360.0),
     "station_level_pressure": (100.0, 1100.0),
-    "visibility": (0.0, 5000.0),
 }
 
 # Largest acceptable gap (hours) between consecutive observations of one station.
@@ -105,12 +106,14 @@ def validate_weather_frame(data: pd.DataFrame) -> dict:
     report["missing_values"] = missing
 
     impossible_rows: list[dict] = []
+    impossible_mask = pd.Series(False, index=frame.index)
     for column, (lower, upper) in IMPOSSIBLE_RANGES.items():
         if column not in frame.columns:
             continue
         invalid = frame[column].notna() & (
             (frame[column] < lower) | (frame[column] > upper)
         )
+        impossible_mask |= invalid
         count = int(invalid.sum())
         if count:
             impossible_rows.extend(
@@ -125,18 +128,19 @@ def validate_weather_frame(data: pd.DataFrame) -> dict:
                     for _, row in frame.loc[invalid].head(20).iterrows()
                 ]
             )
-    report["impossible_readings"] = impossible_rows
-    report["impossible_reading_rows"] = len(impossible_rows)
-
     dew_point_impossible = False
     if "dew_point_temperature" in frame.columns and "temperature" in frame.columns:
         dew_point_impossible = bool(
-            (
-                frame["dew_point_temperature"].notna()
-                & frame["temperature"].notna()
-                & (frame["dew_point_temperature"] > frame["temperature"])
-            ).any()
+            (frame["dew_point_temperature"].notna()
+             & frame["temperature"].notna()
+             & (frame["dew_point_temperature"] > frame["temperature"])).any()
         )
+        dew_point_mask = (
+            frame["dew_point_temperature"].notna()
+            & frame["temperature"].notna()
+            & (frame["dew_point_temperature"] > frame["temperature"])
+        )
+        impossible_mask |= dew_point_mask
     if dew_point_impossible:
         impossible_rows.append(
             {
@@ -148,7 +152,7 @@ def validate_weather_frame(data: pd.DataFrame) -> dict:
             }
         )
     report["impossible_readings"] = impossible_rows
-    report["impossible_reading_rows"] = len(impossible_rows)
+    report["impossible_reading_rows"] = int(impossible_mask.sum())
 
     duplicates: list[dict] = []
     if {"STATION", "DATE"}.issubset(frame.columns):
@@ -209,6 +213,17 @@ def load_observations(path: str | Path = DEFAULT_DATASET) -> tuple[pd.DataFrame,
     data["fog"] = pd.to_numeric(data["fog"], errors="coerce")
 
     validation = validate_weather_frame(data)
+    for column, (lower, upper) in IMPOSSIBLE_RANGES.items():
+        if column in data:
+            invalid = data[column].notna() & ~data[column].between(lower, upper)
+            data.loc[invalid, column] = np.nan
+    if {"temperature", "dew_point_temperature"}.issubset(data.columns):
+        invalid_dew_point = (
+            data["temperature"].notna()
+            & data["dew_point_temperature"].notna()
+            & (data["dew_point_temperature"] > data["temperature"])
+        )
+        data.loc[invalid_dew_point, "dew_point_temperature"] = np.nan
     invalid_timestamp = data["DATE"].isna()
     invalid_coordinates = (
         data["LATITUDE"].isna()

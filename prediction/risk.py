@@ -7,8 +7,7 @@ risk terminology stays consistent everywhere. All bands are configurable via
 
 from __future__ import annotations
 
-import math
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 # (lower bound, upper bound, label, color hex) — ordered from lowest to highest.

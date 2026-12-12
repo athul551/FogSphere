@@ -1,12 +1,19 @@
-name: fog_prediction
+name: fogsphere
 channels:
-  - snowflake
+  - conda-forge
 dependencies:
   - python=3.11
-  - streamlit
-  - pandas
-  - numpy
-  - scikit-learn
-  - joblib
-  - plotly
-  - requests
+  - pip
+  - pip:
+      - pandas==3.0.3
+      - numpy==2.4.6
+      - scikit-learn==1.9.0
+      - joblib==1.5.3
+      - fastapi==0.128.0
+      - uvicorn==0.30.6
+      - slowapi==0.1.10
+      - streamlit==1.62.0
+      - plotly==7.0.0
+      - requests==2.34.2
+      - tqdm==4.68.3
+      - python-dotenv==1.0.1

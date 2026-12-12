@@ -8,6 +8,7 @@ import numpy as np
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
+    brier_score_loss,
     confusion_matrix,
     f1_score,
     precision_score,
@@ -35,7 +36,9 @@ def threshold_sweep(
 ) -> list[dict[str, Any]]:
     """Evaluate precision/recall/F1 for each threshold."""
 
-    candidates = sorted(float(value) for value in (thresholds if thresholds is not None else DEFAULT_THRESHOLDS))
+    candidates = sorted({
+        float(value) for value in (thresholds if thresholds is not None else DEFAULT_THRESHOLDS)
+    })
     results: list[dict[str, Any]] = []
     for threshold in candidates:
         labels = predict_labels(probabilities, threshold)
@@ -57,7 +60,16 @@ def choose_threshold(
 ) -> dict[str, Any]:
     """Pick the threshold with the best validation F1 (ties broken by recall)."""
 
-    sweep = threshold_sweep(y_true, probabilities, thresholds)
+    configured = list(thresholds if thresholds is not None else DEFAULT_THRESHOLDS)
+    base_sweep = threshold_sweep(y_true, probabilities, configured)
+    base_best = max(base_sweep, key=lambda row: (row["f1"], row["recall"], -row["threshold"]))
+    if base_best["f1"] >= 1.0:
+        return {**base_best, "sweep": base_sweep}
+    scores = np.asarray(list(probabilities), dtype=float)
+    # Include score quantiles so calibration's often narrow probability range
+    # doesn't get skipped by a coarse, fixed 0.01 probability grid.
+    quantiles = np.quantile(scores, np.linspace(0.0, 1.0, 201)).tolist() if len(scores) else []
+    sweep = base_sweep + threshold_sweep(y_true, probabilities, quantiles)
     best = max(sweep, key=lambda row: (row["f1"], row["recall"], -row["threshold"]))
     return {
         "threshold": float(best["threshold"]),
@@ -84,6 +96,7 @@ def evaluate_metrics(
         "recall": float(recall_score(y_true_list, labels, zero_division=0) or 0.0),
         "f1": float(f1_score(y_true_list, labels, zero_division=0) or 0.0),
         "pr_auc": float(average_precision_score(y_true_list, probabilities_array)),
+        "brier_score": float(brier_score_loss(y_true_list, probabilities_array)),
         "accuracy": float(accuracy_score(y_true_list, labels)),
         "support": int(sum(y_true_list)),
         "predicted_fog": int(sum(labels)),
@@ -123,12 +136,12 @@ def confidence_intervals(
 
     y_true_list = [int(value) for value in y_true]
     probabilities_list = [float(value) for value in probabilities]
-    labels = predict_labels(probabilities_list, threshold)
-
     rng = np.random.default_rng(20240607)
     f1_samples: list[float] = []
     precision_samples: list[float] = []
     recall_samples: list[float] = []
+    pr_auc_samples: list[float] = []
+    roc_auc_samples: list[float] = []
     n = len(y_true_list)
     y_true_array = np.asarray(y_true_list, dtype=int)
     probabilities_array = np.asarray(probabilities_list, dtype=float)
@@ -140,6 +153,9 @@ def confidence_intervals(
         f1_samples.append(float(f1_score(y_true_array[index], sample_labels, zero_division=0) or 0.0))
         precision_samples.append(float(precision_score(y_true_array[index], sample_labels, zero_division=0) or 0.0))
         recall_samples.append(float(recall_score(y_true_array[index], sample_labels, zero_division=0) or 0.0))
+        sample_probabilities = probabilities_array[index]
+        pr_auc_samples.append(float(average_precision_score(y_true_array[index], sample_probabilities)))
+        roc_auc_samples.append(float(roc_auc_score(y_true_array[index], sample_probabilities)))
 
     intervals = {
         "precision": _percentile_interval(precision_samples, confidence_level),
@@ -151,6 +167,8 @@ def confidence_intervals(
         "precision": intervals["precision"],
         "recall": intervals["recall"],
         "f1": intervals["f1"],
+        "pr_auc": _percentile_interval(pr_auc_samples, confidence_level),
+        "roc_auc": _percentile_interval(roc_auc_samples, confidence_level),
         "method": "bootstrap",
         "samples": int(n_bootstrap),
     }

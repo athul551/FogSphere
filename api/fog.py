@@ -21,23 +21,25 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from functools import lru_cache
 
 import joblib
 import numpy as np
 import pandas as pd
 
+from prediction.model_compat import (
+    ModelCompatibilityError,
+    validate_model_compatibility,
+)
 from prediction.features import (
     LiveConditions,
     apply_overrides,
     build_live_prediction_row,
-    conditions_from_provider,
     forecast_entry_to_conditions,
 )
-from prediction.predict import INSUFFICIENT_HISTORY_STATUS, OK_STATUS, OUT_OF_DISTRIBUTION_STATUS, predict_fog
-from prediction.risk import data_freshness, risk_advisory, risk_level, visibility_risk_level
-from training.feature_engineering import build_forecast_dataset, predictor_columns
+from prediction.predict import INSUFFICIENT_HISTORY_STATUS, OK_STATUS, predict_fog
+from prediction.risk import risk_advisory, risk_level, visibility_risk_level
+from api.weather import WeatherProviderError
+from training.feature_engineering import build_forecast_dataset
 from training.preprocess import load_observations
 
 logger = logging.getLogger("api.fog")
@@ -69,11 +71,16 @@ class FogService:
     def bundle(self) -> dict:
         if self._bundle is None:
             try:
-                self._bundle = joblib.load(self.settings.model_path)
-            except Exception as error:
+                bundle = joblib.load(self.settings.model_path)
+            except (OSError, EOFError, ValueError, ImportError, AttributeError) as error:
                 raise ModelUnavailableError(
                     f"Saved fog model could not be loaded: {error}"
                 ) from error
+            try:
+                validate_model_compatibility(bundle)
+            except ModelCompatibilityError as error:
+                raise ModelUnavailableError(str(error)) from error
+            self._bundle = bundle
         return self._bundle
 
     @property
@@ -88,11 +95,14 @@ class FogService:
                 "validation": bundle["metrics"][horizon]["validation"],
                 "test": bundle["metrics"][horizon]["test"],
                 "confidence_intervals": bundle["metrics"][horizon]["confidence_intervals"],
+                "algorithm": bundle["metrics"][horizon].get("algorithm"),
+                "calibration": bundle["metrics"][horizon].get("calibration"),
                 "test_rows": bundle["metrics"][horizon]["test_rows"],
                 "test_fog_rows": bundle["metrics"][horizon]["test_fog_rows"],
             }
         return {
             "model_version": bundle["model_version"],
+            "sklearn_version": bundle.get("sklearn_version"),
             "algorithm": bundle.get("algorithm"),
             "trained_at": bundle.get("trained_at"),
             "data_timestamp": bundle.get("trained_at"),
@@ -103,6 +113,8 @@ class FogService:
             "metrics": horizons_payload,
             "split": bundle.get("split") or {},
             "calibration": bundle.get("calibration") or {},
+            "target_semantics": bundle.get("target_semantics"),
+            "candidate_selection": bundle.get("candidate_selection"),
             "visibility_used_as_feature": bundle.get("visibility_used_as_feature", False),
             "lag_semantics": bundle.get("lag_semantics"),
         }
@@ -114,7 +126,10 @@ class FogService:
 
         if self._history is None:
             observations, _ = load_observations(self.settings.dataset_path)
-            engineered = build_forecast_dataset(observations)
+            engineered = build_forecast_dataset(
+                observations,
+                horizons=tuple(int(horizon) for horizon in self.bundle["horizons"]),
+            )
             self._history = {}
             for (station_id, name), group in engineered.groupby(["STATION", "Station_name"]):
                 self._history[station_id] = StationHistory(
@@ -210,13 +225,15 @@ class FogService:
 
         from concurrent.futures import ThreadPoolExecutor
 
-        def _fetch(station: dict) -> tuple[dict, LiveConditions | None, str, Exception | None]:
+        def _fetch(
+            station: dict,
+        ) -> tuple[dict, LiveConditions | None, str, WeatherProviderError | None]:
             try:
                 conditions, note = self.weather.latest_available(
                     station["latitude"], station["longitude"]
                 )
                 return station, conditions, note, None
-            except Exception as error:
+            except WeatherProviderError as error:
                 return station, None, str(error), error
 
         with ThreadPoolExecutor(max_workers=min(8, len(nearby))) as executor:
@@ -232,7 +249,7 @@ class FogService:
                 entry = self.predict_station(station, conditions, horizon=1)
                 entry["weather_note"] = note
                 results.append(entry)
-            except Exception as predict_error:
+            except (ValueError, KeyError, ModelUnavailableError) as predict_error:
                 logger.warning("Prediction failed for %s: %s", station["name"], predict_error)
                 errors.append(f"{station['name']}: {predict_error}")
 
@@ -345,7 +362,7 @@ class FogService:
             raise LookupError(note or "Live weather unavailable for timeline.")
         try:
             forecast_entries = self.weather.forecast(station["latitude"], station["longitude"])
-        except Exception as error:
+        except WeatherProviderError as error:
             logger.warning("Forecast unavailable for timeline: %s", error)
             forecast_entries = []
 

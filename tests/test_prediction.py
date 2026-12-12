@@ -9,6 +9,7 @@ from sklearn.pipeline import Pipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from prediction.model_compat import ModelCompatibilityError, validate_model_compatibility
 from prediction.predict import (
     INSUFFICIENT_HISTORY_STATUS,
     OUT_OF_DISTRIBUTION_STATUS,
@@ -98,6 +99,8 @@ class PredictionStatusTests(unittest.TestCase):
         self.assertIsNotNone(result["fog_probability"])
         self.assertEqual(result["model_version"], "test-bundle")
         self.assertEqual(result["data_timestamp"], "2026-01-01")
+        self.assertEqual(result["horizon_observations"], 1)
+        self.assertIn("not N elapsed wall-clock hours", result["horizon_semantics"])
         self.assertEqual(result["dataset_version"], "test-dataset")
         self.assertIn("confidence", result)
         self.assertIn("feature_freshness", result)
@@ -119,6 +122,17 @@ class PredictionStatusTests(unittest.TestCase):
     def test_unsupported_horizon_raises(self):
         with self.assertRaises(ValueError):
             predict_fog(_row(), "Test", 24, self.bundle)
+
+
+class ModelCompatibilityTests(unittest.TestCase):
+    def test_exact_sklearn_version_is_required(self):
+        import sklearn
+
+        validate_model_compatibility({"sklearn_version": sklearn.__version__})
+        with self.assertRaisesRegex(ModelCompatibilityError, "requires scikit-learn"):
+            validate_model_compatibility({"sklearn_version": "0.0.0"})
+        with self.assertRaisesRegex(ModelCompatibilityError, "no scikit-learn"):
+            validate_model_compatibility({})
 
 
 if __name__ == "__main__":
