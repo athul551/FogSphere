@@ -35,7 +35,7 @@ export default function RiskMap({ userLocation, stations, selectedId, onSelect }
   useEffect(() => {
     if (mapInstance.current || !mapRef.current) return
     const map = L.map(mapRef.current, {
-      center: [userLocation?.latitude || 10.23, userLocation?.longitude || 77.47],
+      center: [10.23, 77.47],
       zoom: 8,
       zoomControl: true,
       attributionControl: true,
