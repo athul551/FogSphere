@@ -111,10 +111,14 @@ React (Vite + React):
 ```bash
 cd web
 npm install
-npm run dev       # dev server
+npm run dev       # http://127.0.0.1:5173 (requires the API on port 8000)
 npm run build     # production build into web/dist
 npm run lint      # lint
 ```
+
+For local development, keep the API (`uv run uvicorn api.main:app --reload`)
+and Vite dev server running in separate terminals. Vite proxies `/api` requests
+to `http://127.0.0.1:8000`.
 
 ## Running the Tests
 
@@ -147,6 +151,22 @@ confidence, out-of-distribution handling, and API service behavior.
 | GET | `/api/historical/compare` | Station comparison |
 | GET | `/api/historical/stations` | Available historical stations |
 | GET | `/api/historical/prediction-vs-observation` | Prediction vs. observed fog |
+
+### What-if simulator
+
+The dashboard simulator adjusts temperature (°C), relative humidity (%), wind
+speed (m/s), and pressure (hPa), then runs the saved model without changing the
+production model. It uses the nearest station within the selected radius that
+has the historical data required for a prediction.
+
+The result shows original and simulated fog probabilities and their difference
+in percentage points. The categorical risk band may remain unchanged when a
+probability shift does not cross a band threshold. If no nearby station has
+sufficient history, or the adjusted conditions are outside the model's supported
+range, the simulator displays an explanatory message instead of a probability.
+
+The corresponding endpoint is `POST /api/fog/simulate`; its `overrides` object
+accepts `temperature`, `relative_humidity`, `wind_speed`, and `pressure`.
 
 ### Authentication
 
