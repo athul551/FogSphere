@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import api from './api'
 import { REFERENCE_LOCATIONS, formatCoords, getUserLocation } from './geolocation'
 import RiskMap from './components/RiskMap'
@@ -13,9 +13,15 @@ const RISK_COLORS = {
 }
 
 const FRESHNESS_ICON = { live: '🟢', delayed: '🟡', unavailable: '🔴' }
+const EMPTY_STATIONS = []
 
 function riskColor(level) {
   return RISK_COLORS[level] || RISK_COLORS['VERY LOW']
+}
+
+function parseBase(text, fallback = 20) {
+  const value = parseFloat(String(text ?? '').replace(/[°%]/g, ''))
+  return Number.isFinite(value) ? value : fallback
 }
 
 function Loading({ label }) {
@@ -58,16 +64,17 @@ export default function App() {
   const [selectedStationId, setSelectedStationId] = useState(null)
   const [historical, setHistorical] = useState(null)
   const [comparison, setComparison] = useState(null)
-  const [histLoading, setHistLoading] = useState(false)
+  const [histLoadedStationId, setHistLoadedStationId] = useState(null)
 
   const [explanation, setExplanation] = useState(null)
   const [modelInfo, setModelInfo] = useState(null)
 
   const [pvo, setPvo] = useState(null)
-  const [pvoLoading, setPvoLoading] = useState(false)
+  const [pvoLoadedStationId, setPvoLoadedStationId] = useState(null)
 
   const [sim, setSim] = useState(null)
   const [simLoading, setSimLoading] = useState(false)
+  const [simError, setSimError] = useState(null)
 
   const loadAll = useCallback(async (lat, lon, radius, limit) => {
     const requestId = ++requestIdRef.current
@@ -144,19 +151,26 @@ export default function App() {
   // Historical analysis for the selected station
   useEffect(() => {
     if (!selectedStationId) return
-    setHistLoading(true)
-    setHistorical(null)
+    let cancelled = false
     api.historicalStation(selectedStationId)
-      .then(setHistorical)
-      .catch(() => setHistorical(null))
-      .finally(() => setHistLoading(false))
+      .then((result) => {
+        if (!cancelled) setHistorical(result)
+      })
+      .catch(() => {
+        if (!cancelled) setHistorical(null)
+      })
+      .finally(() => {
+        if (!cancelled) setHistLoadedStationId(selectedStationId)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [selectedStationId])
 
   // Historical prediction-vs-observation points for the selected station
   useEffect(() => {
     if (!selectedStationId) return
     let cancelled = false
-    setPvoLoading(true)
     api
       .historicalPredictionVsObservation(selectedStationId, 1)
       .then((result) => {
@@ -166,7 +180,7 @@ export default function App() {
         if (!cancelled) setPvo(null)
       })
       .finally(() => {
-        if (!cancelled) setPvoLoading(false)
+        if (!cancelled) setPvoLoadedStationId(selectedStationId)
       })
     return () => {
       cancelled = true
@@ -174,11 +188,10 @@ export default function App() {
   }, [selectedStationId])
 
   const localized = fogData?.localized
-  const stations = fogData?.stations ?? []
-  const selectedStation = useMemo(
-    () => stations.find((s) => s.station.station_id === selectedStationId),
-    [stations, selectedStationId]
-  )
+  const stations = fogData?.stations ?? EMPTY_STATIONS
+  const selectedStation = stations.find((s) => s.station.station_id === selectedStationId)
+  const histLoading = Boolean(selectedStationId && histLoadedStationId !== selectedStationId)
+  const pvoLoading = Boolean(selectedStationId && pvoLoadedStationId !== selectedStationId)
   const nearestStation = stations[0]
   const nearestStationInfo = fogData?.nearest_station || nearestStation?.station
 
@@ -195,6 +208,7 @@ export default function App() {
   const runSimulation = async (overrides) => {
     if (!userLocation) return
     setSimLoading(true)
+    setSimError(null)
     try {
       const result = await api.simulate({
         latitude: userLocation.latitude,
@@ -203,8 +217,9 @@ export default function App() {
         overrides,
       })
       setSim(result)
-    } catch {
+    } catch (error) {
       setSim(null)
+      setSimError(error.message || 'Simulation failed. Please try again.')
     } finally {
       setSimLoading(false)
     }
@@ -684,10 +699,12 @@ export default function App() {
               🔬 What-If Simulator <span className="card-note">· Simulation (production model untouched)</span>
             </h2>
             <Simulator
+              key={selectedStationId}
               base={nearestStation}
               onRun={runSimulation}
               loading={simLoading}
               result={sim}
+              error={simError}
             />
           </section>
 
@@ -768,38 +785,26 @@ export default function App() {
 
 /* ------------------------------------------------------------ simulator */
 
-function Simulator({ base, onRun, loading, result }) {
-  const [temperature, setTemperature] = useState(null)
-  const [humidity, setHumidity] = useState(null)
-  const [wind, setWind] = useState(null)
-  const [dewPoint, setDewPoint] = useState(null)
-  const [pressure, setPressure] = useState(null)
-  const [dirty, setDirty] = useState(false)
-
-  const parseBase = (text, fallback = 20) => {
-    const value = parseFloat(String(text).replace(/[°%]/g, ''))
-    return Number.isFinite(value) ? value : fallback
-  }
-
-  useEffect(() => {
-    if (base && !dirty) {
-      setTemperature(parseBase(base.conditions?.temperature))
-      setHumidity(parseBase(base.conditions?.relative_humidity, 60))
-      setWind(parseBase(base.conditions?.wind_speed, 3))
-      setPressure(parseBase(base.conditions?.pressure, 1013))
-      setDewPoint(null)
-    }
-  }, [base, dirty])
+function Simulator({ base, onRun, loading, result, error }) {
+  const [temperature, setTemperature] = useState(() => parseBase(base?.conditions?.temperature))
+  const [humidity, setHumidity] = useState(() => parseBase(base?.conditions?.relative_humidity, 60))
+  const [wind, setWind] = useState(() => parseBase(base?.conditions?.wind_speed, 3))
+  const [pressure, setPressure] = useState(() => parseBase(base?.conditions?.pressure, 1013))
 
   const buildOverrides = () => {
     const overrides = {}
     if (temperature != null) overrides.temperature = temperature
     if (humidity != null) overrides.relative_humidity = humidity
     if (wind != null) overrides.wind_speed = wind
-    if (dewPoint != null) overrides.dew_point = dewPoint
     if (pressure != null) overrides.pressure = pressure
     return overrides
   }
+  const originalProbability = result?.original?.fog_probability
+  const simulatedProbability = result?.simulated?.fog_probability
+  const probabilityChange =
+    Number.isFinite(originalProbability) && Number.isFinite(simulatedProbability)
+      ? (simulatedProbability - originalProbability) * 100
+      : null
 
   return (
     <div>
@@ -815,7 +820,6 @@ function Simulator({ base, onRun, loading, result }) {
             step={0.5}
             value={temperature ?? 20}
             onChange={(e) => {
-              setDirty(true)
               setTemperature(Number(e.target.value))
             }}
           />
@@ -831,7 +835,6 @@ function Simulator({ base, onRun, loading, result }) {
             step={1}
             value={humidity ?? 60}
             onChange={(e) => {
-              setDirty(true)
               setHumidity(Number(e.target.value))
             }}
           />
@@ -847,7 +850,6 @@ function Simulator({ base, onRun, loading, result }) {
             step={0.1}
             value={wind ?? 3}
             onChange={(e) => {
-              setDirty(true)
               setWind(Number(e.target.value))
             }}
           />
@@ -863,7 +865,6 @@ function Simulator({ base, onRun, loading, result }) {
             step={1}
             value={pressure ?? 1013}
             onChange={(e) => {
-              setDirty(true)
               setPressure(Number(e.target.value))
             }}
           />
@@ -877,12 +878,13 @@ function Simulator({ base, onRun, loading, result }) {
           Simulated risk re-runs the saved model on adjusted values.
         </span>
       </div>
+      {error ? <div className="warn-box" role="alert" style={{ marginTop: 12 }}>{error}</div> : null}
       {result ? (
-        <div className="sim-result">
+        result.status === 'ok' ? <div className="sim-result">
           <div>
             <div className="sim-label">Original risk</div>
             <div className="sim-val" style={{ color: riskColor(result.original.risk_level) }}>
-              {(result.original.fog_probability * 100).toFixed(0)}%
+              {(result.original.fog_probability * 100).toFixed(2)}%
             </div>
             <div className="s-risk" style={{ color: riskColor(result.original.risk_level) }}>
               {result.original.risk_level}
@@ -892,12 +894,20 @@ function Simulator({ base, onRun, loading, result }) {
           <div>
             <div className="sim-label">Simulated risk</div>
             <div className="sim-val" style={{ color: riskColor(result.simulated.risk_level) }}>
-              {(result.simulated.fog_probability * 100).toFixed(0)}%
+              {(result.simulated.fog_probability * 100).toFixed(2)}%
             </div>
             <div className="s-risk" style={{ color: riskColor(result.simulated.risk_level) }}>
               {result.simulated.risk_level}
             </div>
           </div>
+          {probabilityChange != null ? (
+            <div className="sim-change" role="status">
+              Change: {probabilityChange >= 0 ? '+' : ''}{probabilityChange.toFixed(4)} percentage points.
+              Risk band can remain the same when the change does not cross a band threshold.
+            </div>
+          ) : null}
+        </div> : <div className="info-note" role="status" style={{ marginTop: 12 }}>
+          {result.note || 'A simulation result is unavailable for this station.'}
         </div>
       ) : null}
     </div>
