@@ -150,6 +150,21 @@ class OverrideTests(unittest.TestCase):
         self.assertAlmostEqual(row["dew_point_depression"].iloc[0], 0.0, places=1)
         self.assertAlmostEqual(row["humidity_temp"].iloc[0], 1800.0)
 
+    def test_combined_simulator_overrides_are_all_applied(self):
+        row = apply_overrides(
+            self._row(),
+            {
+                "temperature": 18.0,
+                "relative_humidity": 75.0,
+                "wind_speed": 5.0,
+                "pressure": 1000.0,
+            },
+        )
+        self.assertEqual(row["temperature"].iloc[0], 18.0)
+        self.assertEqual(row["relative_humidity"].iloc[0], 75.0)
+        self.assertEqual(row["wind_speed"].iloc[0], 5.0)
+        self.assertEqual(row["station_level_pressure"].iloc[0], 1000.0)
+
 
 if __name__ == "__main__":
     unittest.main()
