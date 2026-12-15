@@ -137,6 +137,10 @@ class OverrideTests(unittest.TestCase):
         row = apply_overrides(self._row(), {"pressure": 1000.0})
         self.assertEqual(row["station_level_pressure"].iloc[0], 1000.0)
 
+    def test_pressure_override_accepts_feature_name(self):
+        row = apply_overrides(self._row(), {"station_level_pressure": 1005.0})
+        self.assertEqual(row["station_level_pressure"].iloc[0], 1005.0)
+
 
 if __name__ == "__main__":
     unittest.main()
