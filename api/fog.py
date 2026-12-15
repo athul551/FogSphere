@@ -495,11 +495,22 @@ class FogService:
 
         radius = self.settings.default_radius_km if radius_km is None else radius_km
         nearby = self.stations.nearby(
-            latitude, longitude, radius_km=radius, limit=1, min_results=1
+            latitude,
+            longitude,
+            radius_km=radius,
+            limit=max(self.settings.max_stations, 1),
+            min_results=1,
         )
         if not nearby:
             raise LookupError(f"No weather stations found within {radius:.0f} km.")
-        station = nearby[0]
+        station = next(
+            (candidate for candidate in nearby if self.station_history(candidate["station_id"])),
+            None,
+        )
+        if station is None:
+            raise LookupError(
+                f"No station with prediction history was found within {radius:.0f} km."
+            )
         conditions, note = self.weather.latest_available(station["latitude"], station["longitude"])
         if conditions is None:
             raise LookupError(note or "Live weather unavailable for simulation.")
@@ -510,14 +521,8 @@ class FogService:
             "observed_at": conditions.observed_at,
             "history_rows": int(len(history.data)) if history is not None else 0,
         }
-        if history is None:
-            base = self._withheld_prediction(
-                station, 1, INSUFFICIENT_HISTORY_STATUS,
-                f"No GHCNh training history is available for station {station.get('station_id')}.",
-            )
-        else:
-            base_frame, _ = build_live_prediction_row(history.data, conditions)
-            base = predict_fog(base_frame, station["name"], 1, self.bundle, context=context)
+        base_frame, _ = build_live_prediction_row(history.data, conditions)
+        base = predict_fog(base_frame, station["name"], 1, self.bundle, context=context)
 
         if base.get("status") != OK_STATUS:
             return {
