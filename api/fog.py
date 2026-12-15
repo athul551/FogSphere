@@ -553,7 +553,22 @@ class FogService:
 
         bundle = self.bundle
         rf = bundle["models"][bundle["horizons"][0]].named_steps["model"]
-        importance = dict(zip(bundle["features"], rf.feature_importances_))
+        # CalibratedClassifierCV wraps the fitted RandomForest. sklearn's
+        # calibrated_classifiers_ contains one fitted estimator per fold.
+        calibrated = getattr(rf, "calibrated_classifiers_", None)
+        estimators = [getattr(classifier, "estimator", None) for classifier in calibrated or []]
+        fitted_importances = [
+            estimator.feature_importances_
+            for estimator in estimators
+            if hasattr(estimator, "feature_importances_")
+        ]
+        if fitted_importances:
+            feature_importances = np.mean(fitted_importances, axis=0)
+        elif hasattr(rf, "feature_importances_"):
+            feature_importances = rf.feature_importances_
+        else:
+            raise ModelUnavailableError("The loaded model does not expose feature importances.")
+        importance = dict(zip(bundle["features"], feature_importances))
         groups = [
             ("Temperature", ["temperature"]),
             ("Dew point depression", ["dew_point_depression"]),
