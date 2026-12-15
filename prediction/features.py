@@ -189,7 +189,10 @@ def apply_overrides(row: pd.DataFrame, overrides: dict[str, float]) -> pd.DataFr
     temperature = _scalar(overrides.get("temperature"), row["temperature"])
     humidity = _scalar(overrides.get("relative_humidity"), row["relative_humidity"])
     wind_speed = _scalar(overrides.get("wind_speed"), row["wind_speed"])
-    pressure = _scalar(overrides.get("station_level_pressure"), row["station_level_pressure"])
+    pressure = _scalar(
+        overrides.get("station_level_pressure", overrides.get("pressure")),
+        row["station_level_pressure"],
+    )
     dew_point = _scalar(overrides.get("dew_point"), row["dew_point_temperature"])
 
     if overrides.get("relative_humidity") is not None and overrides.get("dew_point") is None:

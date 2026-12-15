@@ -133,6 +133,10 @@ class OverrideTests(unittest.TestCase):
         row = apply_overrides(self._row(), {"relative_humidity": 100.0})
         self.assertAlmostEqual(row["dew_point_temperature"].iloc[0], row["temperature"].iloc[0], places=1)
 
+    def test_pressure_override_uses_api_field_name(self):
+        row = apply_overrides(self._row(), {"pressure": 1000.0})
+        self.assertEqual(row["station_level_pressure"].iloc[0], 1000.0)
+
 
 if __name__ == "__main__":
     unittest.main()
