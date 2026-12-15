@@ -232,6 +232,7 @@ input[type='range'] { width: 100%; accent-color: var(--accent); }
 .sim-result .sim-val { font-size: 26px; font-weight: 800; }
 .sim-result .sim-arrow { color: var(--text-faint); font-size: 20px; }
 .sim-result .sim-label { font-size: 10.5px; color: var(--text-faint); letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 4px; font-weight: 700; }
+.sim-result .sim-change { grid-column: 1 / -1; color: var(--text-faint); font-size: 11.5px; }
 
 /* ------------------------------------------------------------ advisory */
 .advisory-text { font-size: 14.5px; }
