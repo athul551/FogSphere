@@ -205,7 +205,7 @@ class LiveWeatherService:
         key = self._key(latitude, longitude)
         with self._lock:
             entry = self._cache.get(key)
-            age = time.time() - entry.fetched_at if entry else None
+            age = time.monotonic() - entry.fetched_at if entry else None
         if entry is None:
             return None, "Live weather data temporarily unavailable. No recent observation exists for this location."
         if age is not None and age > max_age_seconds:

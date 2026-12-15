@@ -22,6 +22,8 @@ Run from the repository root:
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Security
@@ -70,6 +72,30 @@ app.add_middleware(
 
 limiter = Limiter(key_func=get_remote_address, default_limits=[])
 app.state.limiter = limiter
+
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets: dict[str, tuple[float, int]] = {}
+
+
+@app.middleware("http")
+async def enforce_rate_limit(request: Request, call_next):
+    """Apply the configured per-client fixed-window limit to API requests."""
+    if request.method == "OPTIONS" or settings.rate_limit_requests <= 0:
+        return await call_next(request)
+    client = get_remote_address(request)
+    now = time.monotonic()
+    with _rate_limit_lock:
+        started, count = _rate_limit_buckets.get(client, (now, 0))
+        if now - started >= settings.rate_limit_window_seconds:
+            started, count = now, 0
+        if count >= settings.rate_limit_requests:
+            return JSONResponse(
+                status_code=429,
+                content={"error": "rate_limit", "message": "Too many requests. Please slow down."},
+                headers={"Retry-After": str(max(1, int(settings.rate_limit_window_seconds - (now - started))))},
+            )
+        _rate_limit_buckets[client] = (started, count + 1)
+    return await call_next(request)
 
 
 # --------------------------------------------------------------------------

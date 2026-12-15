@@ -37,29 +37,29 @@ def _env_float(name: str, default: float) -> float:
 @dataclass(frozen=True)
 class Settings:
     # Live weather provider selection (currently: "wttr.in").
-    weather_provider: str = os.getenv("WEATHER_PROVIDER", "wttr.in")
+    weather_provider: str = field(default_factory=lambda: os.getenv("WEATHER_PROVIDER", "wttr.in"))
 
     # Optional API keys for future providers (never required for wttr.in).
-    open_weather_key: str = os.getenv("OPENWEATHER_API_KEY", "")
-    weatherapi_key: str = os.getenv("WEATHERAPI_KEY", "")
-    api_key: str = os.getenv("FOG_API_KEY", "")
+    open_weather_key: str = field(default_factory=lambda: os.getenv("OPENWEATHER_API_KEY", ""))
+    weatherapi_key: str = field(default_factory=lambda: os.getenv("WEATHERAPI_KEY", ""))
+    api_key: str = field(default_factory=lambda: os.getenv("FOG_API_KEY", ""))
 
     # Station search
-    default_radius_km: float = _env_float("STATION_RADIUS_KM", 100.0)
-    max_stations: int = _env_int("MAX_STATIONS", 8)
-    min_stations: int = _env_int("MIN_STATIONS", 1)
+    default_radius_km: float = field(default_factory=lambda: _env_float("STATION_RADIUS_KM", 100.0))
+    max_stations: int = field(default_factory=lambda: _env_int("MAX_STATIONS", 8))
+    min_stations: int = field(default_factory=lambda: _env_int("MIN_STATIONS", 1))
 
     # Caching (seconds)
-    weather_cache_ttl: int = _env_int("WEATHER_CACHE_TTL", 600)
-    historical_cache_ttl: int = _env_int("HISTORICAL_CACHE_TTL", 3600)
+    weather_cache_ttl: int = field(default_factory=lambda: _env_int("WEATHER_CACHE_TTL", 600))
+    historical_cache_ttl: int = field(default_factory=lambda: _env_int("HISTORICAL_CACHE_TTL", 3600))
 
     # Rate limiting
-    rate_limit_requests: int = _env_int("RATE_LIMIT_REQUESTS", 60)
-    rate_limit_window_seconds: int = _env_int("RATE_LIMIT_WINDOW_SECONDS", 60)
+    rate_limit_requests: int = field(default_factory=lambda: _env_int("RATE_LIMIT_REQUESTS", 60))
+    rate_limit_window_seconds: int = field(default_factory=lambda: _env_int("RATE_LIMIT_WINDOW_SECONDS", 60))
 
     # Distance weighting for localized risk (IDW)
-    idw_power: float = _env_float("IDW_POWER", 1.0)
-    idw_epsilon_km: float = _env_float("IDW_EPSILON_KM", 1.0)
+    idw_power: float = field(default_factory=lambda: _env_float("IDW_POWER", 1.0))
+    idw_epsilon_km: float = field(default_factory=lambda: _env_float("IDW_EPSILON_KM", 1.0))
 
     # Paths
     project_root: Path = PROJECT_ROOT
@@ -79,7 +79,7 @@ class Settings:
     )
 
     # API key enforcement (optional; required before public deployment).
-    require_api_key: bool = bool(os.getenv("FOG_API_KEY", ""))
+    require_api_key: bool = field(default_factory=lambda: bool(os.getenv("FOG_API_KEY", "")))
 
 
 def load_settings() -> Settings:
