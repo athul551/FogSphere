@@ -104,7 +104,11 @@ def conditions_from_provider(payload: dict, provider: str) -> LiveConditions:
     if dew_point is None and temperature is not None and humidity is not None:
         dew_point = compute_dew_point(temperature, humidity)
 
-    observed_at = parse_timestamp(payload.get("observed_at")) or datetime.now(timezone.utc)
+    observed_at = parse_timestamp(payload.get("observed_at"))
+    if observed_at is None:
+        # Providers must supply a timestamp for operational freshness claims.
+        # Using the local fetch time would fabricate an observation timestamp.
+        raise ValueError("Live or forecast conditions require an observed_at timestamp")
 
     return LiveConditions(
         temperature=temperature,

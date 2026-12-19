@@ -77,6 +77,9 @@ class WttrProvider(WeatherProvider):
         if not conditions:
             raise WeatherProviderError("Live weather response did not contain current conditions")
         current = conditions[0]
+        # wttr.in's current_condition payload is presented as the provider's
+        # latest available observation, but it does not expose a reliable field
+        # timestamp. Record the fetch time explicitly as an assessed timestamp.
         observed_at = datetime.now(timezone.utc)
         return conditions_from_provider(
             {

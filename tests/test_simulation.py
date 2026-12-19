@@ -22,7 +22,10 @@ def test_simulation_uses_nearest_station_with_training_history():
     service._bundle = {}
     service.stations.nearby.return_value = stations
     service.weather.latest_available.return_value = (
-        conditions_from_provider({"temperature": 20}, "test"),
+        conditions_from_provider(
+            {"temperature": 20, "observed_at": "2026-01-01T00:00:00+00:00"},
+            "test",
+        ),
         "",
     )
     service.station_history = lambda station_id: history if station_id == "HAS-HISTORY" else None

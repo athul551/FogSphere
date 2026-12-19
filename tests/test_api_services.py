@@ -65,19 +65,30 @@ class FreshnessTests(unittest.TestCase):
 class ConditionsTests(unittest.TestCase):
     def test_dew_point_computed_when_missing(self):
         conditions = conditions_from_provider(
-            {"temperature": 20, "relative_humidity": 100}, "test"
+            {
+                "temperature": 20,
+                "relative_humidity": 100,
+                "observed_at": "2026-01-01T00:00:00+00:00",
+            },
+            "test",
         )
         self.assertAlmostEqual(conditions.dew_point, 20.0, places=1)
 
     def test_missing_values_stay_none(self):
-        conditions = conditions_from_provider({"temperature": 20}, "test")
+        conditions = conditions_from_provider(
+            {"temperature": 20, "observed_at": "2026-01-01T00:00:00+00:00"},
+            "test",
+        )
         self.assertIsNone(conditions.relative_humidity)
         self.assertIsNone(conditions.wind_speed)
 
     def test_summary_uses_unavailable(self):
         from prediction.features import summarize_conditions
 
-        conditions = conditions_from_provider({}, "test")
+        conditions = conditions_from_provider(
+            {"observed_at": "2026-01-01T00:00:00+00:00"},
+            "test",
+        )
         summary = summarize_conditions(conditions)
         self.assertEqual(summary["temperature"], "Unavailable")
 
