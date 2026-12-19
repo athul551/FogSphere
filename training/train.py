@@ -81,6 +81,29 @@ def _split_target_rows(rows: pd.DataFrame, horizon: int, end_date: date) -> pd.D
     return rows.loc[rows[target].notna() & (target_date <= end_date)].copy()
 
 
+def station_heldout_splits(frame: pd.DataFrame, heldout_stations: tuple[str, ...]) -> dict:
+    """Reserve complete stations for independent geographic holdout validation."""
+
+    heldout = tuple(str(station).upper() for station in heldout_stations)
+    if not heldout:
+        return {"training": frame, "heldout": frame.iloc[0:0].copy()}
+    station_values = frame["STATION"].astype(str).str.upper()
+    return {
+        "training": frame.loc[~station_values.isin(heldout)].copy(),
+        "heldout": frame.loc[station_values.isin(heldout)].copy(),
+    }
+
+
+def temporal_window_stats(frame: pd.DataFrame, date_column: str = "DATE") -> dict:
+    """Summarize temporal coverage for audit and drift review."""
+
+    stamps = pd.to_datetime(frame[date_column], errors="coerce")
+    valid = stamps.dropna()
+    if valid.empty:
+        return {"start": None, "end": None, "rows": 0}
+    return {"start": valid.min().isoformat(), "end": valid.max().isoformat(), "rows": int(len(valid))}
+
+
 def _dataset_fingerprint(path: str | Path) -> str:
     """Return a stable SHA-256 of the exact dataset bytes used in this run."""
     digest = hashlib.sha256()
@@ -378,6 +401,7 @@ def train_model(
             "model_version": cfg.model_version,
             "random_state": cfg.random_state,
             "require_calibration": cfg.require_calibration,
+            "heldout_stations": list(cfg.heldout_stations),
             "ci_method": cfg.ci_method,
             "ci_samples": cfg.ci_samples,
             "ci_confidence_level": cfg.ci_confidence_level,

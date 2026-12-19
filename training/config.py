@@ -62,6 +62,9 @@ class TrainingConfig:
     ci_samples: int = 200
     ci_confidence_level: float = 0.95
 
+    # Optional complete-station holdout used for geographic validation.
+    heldout_stations: tuple[str, ...] = ()
+
     # Optional environment overrides (FOG_*). ``None`` means "use the default".
     station_env: str | None = "FOG_TRAIN_STATIONS"
     horizons_env: str | None = "FOG_HORIZONS"
@@ -113,7 +116,14 @@ def load_training_config() -> TrainingConfig:
         except ValueError as error:
             raise ValueError(f"{name} must be an ISO date (YYYY-MM-DD), got {value!r}") from error
 
+    heldout_stations = tuple(
+        token.strip().upper()
+        for token in os.getenv("FOG_HELDOUT_STATIONS", "").split(",")
+        if token.strip()
+    )
+
     return TrainingConfig(
+        heldout_stations=heldout_stations,
         train_start=date_setting("FOG_SPLIT_TRAIN_START", DEFAULT_TRAIN_START),
         train_end=date_setting("FOG_SPLIT_TRAIN_END", DEFAULT_TRAIN_END),
         validation_start=date_setting("FOG_SPLIT_VALIDATION_START", DEFAULT_VALIDATION_START),
