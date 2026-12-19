@@ -100,6 +100,8 @@ class PredictionStatusTests(unittest.TestCase):
         self.assertEqual(result["model_version"], "test-bundle")
         self.assertEqual(result["data_timestamp"], "2026-01-01")
         self.assertEqual(result["horizon_observations"], 1)
+        self.assertEqual(result["horizon_hours"], 1)
+        self.assertTrue(result["horizon_deprecated_alias"])
         self.assertIn("not N elapsed wall-clock hours", result["horizon_semantics"])
         self.assertEqual(result["dataset_version"], "test-dataset")
         self.assertIn("confidence", result)

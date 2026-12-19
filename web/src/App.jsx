@@ -533,7 +533,7 @@ export default function App() {
 
             {/* ------------------------------------------------- timeline */}
             <div className="card">
-              <h2 className="card-title">📈 Fog Risk Timeline</h2>
+              <h2 className="card-title">📈 Fog Risk Projection</h2>
               {timelineLoading ? (
                 <Loading label="Building timeline…" />
               ) : timeline ? (
@@ -554,7 +554,7 @@ export default function App() {
                     ))}
                   </div>
                   <div className="info-note">
-                    {timeline.mode_label}
+                    {timeline.mode_label} Model horizons use subsequent observations, not elapsed wall-clock hours.
                     {timeline.steps.some((s) => s.data_mode === 'forecast')
                       ? ' · provider: wttr.in hourly forecast'
                       : ''}
