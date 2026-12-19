@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from training.metrics import choose_threshold, confidence_intervals, evaluate_metrics, threshold_sweep
 from training.preprocess import validate_weather_frame
+from training.train import station_heldout_splits, temporal_window_stats
 from training.config import load_training_config
 
 
@@ -73,6 +74,19 @@ class PreprocessingTests(unittest.TestCase):
         loaded, report = load_observations(path)
         self.assertTrue(pd.isna(loaded.loc[0, "temperature"]))
         self.assertEqual(report.impossible_reading_rows, 1)
+        self.assertEqual(report.duplicate_timestamp_rows, 0)
+
+    def test_duplicate_load_rows_are_removed_and_counted(self):
+        frame = pd.DataFrame([
+            {"STATION": "A", "DATE": "2024-01-01 00:00:00", "fog": 0, "LATITUDE": 10.0, "LONGITUDE": 76.0, "temperature": 10.0, "dew_point_temperature": 8.0},
+            {"STATION": "A", "DATE": "2024-01-01 00:00:00", "fog": 1, "LATITUDE": 10.0, "LONGITUDE": 76.0, "temperature": 11.0, "dew_point_temperature": 9.0},
+        ])
+        path = self._write(frame)
+        from training.preprocess import load_observations
+
+        loaded, report = load_observations(path)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(report.duplicate_timestamp_rows, 1)
 
     def test_unit_assumptions_are_recorded(self):
         report = validate_weather_frame(pd.DataFrame(columns=["STATION", "DATE"]))
@@ -111,6 +125,21 @@ class MetricsTests(unittest.TestCase):
             self.assertIn(key, intervals)
             self.assertIn("lower", intervals[key])
             self.assertIn("upper", intervals[key])
+
+    def test_station_heldout_splits_keep_complete_stations_separate(self):
+        frame = pd.DataFrame([
+            {"STATION": "A", "DATE": pd.Timestamp("2024-01-01")},
+            {"STATION": "B", "DATE": pd.Timestamp("2024-01-02")},
+        ])
+        splits = station_heldout_splits(frame, ("B",))
+        self.assertEqual(splits["training"]["STATION"].tolist(), ["A"])
+        self.assertEqual(splits["heldout"]["STATION"].tolist(), ["B"])
+
+    def test_temporal_window_stats_report_coverage(self):
+        stats = temporal_window_stats(pd.DataFrame({"DATE": ["2024-01-01", "2024-01-03"]}))
+        self.assertEqual(stats["rows"], 2)
+        self.assertIsNotNone(stats["start"])
+        self.assertIsNotNone(stats["end"])
 
     def test_split_dates_can_be_reproduced_from_environment(self):
         with patch.dict("os.environ", {"FOG_SPLIT_TRAIN_END": "2018-12-31"}):

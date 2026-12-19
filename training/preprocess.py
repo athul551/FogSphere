@@ -74,6 +74,7 @@ class CleaningReport:
     impossible_reading_rows: int = 0
     station_gap_reports: list = field(default_factory=list)
     unit_assumptions: dict[str, str] = field(default_factory=dict)
+    duplicate_timestamp_rows: int = 0
 
 
 def _derive_fog_label(data: pd.DataFrame) -> pd.Series:
@@ -250,6 +251,7 @@ def load_observations(path: str | Path = DEFAULT_DATASET) -> tuple[pd.DataFrame,
         impossible_reading_rows=int(validation.get("impossible_reading_rows", 0)),
         station_gap_reports=list(validation.get("station_gaps", [])),
         unit_assumptions=dict(validation.get("units") or UNIT_ASSUMPTIONS),
+        duplicate_timestamp_rows=int(duplicate_mask.sum()),
     )
     return data, report
 
