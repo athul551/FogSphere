@@ -12,4 +12,5 @@
 - Python suite: 49 tests passed
 - Frontend lint: passed
 - Frontend production build: passed
+- Python compileall: passed
 - Model bundle: unchanged; no retraining or accuracy claims were added
