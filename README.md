@@ -85,7 +85,7 @@ The training run saves `model/fog_forecast.joblib` together with:
 - `dataset_version`: dataset identifier (e.g. `ghcnh-fog-v1`)
 - `training_context`: training feature ranges and station list
 
-Reproduce stations, horizons, and split boundaries with `FOG_TRAIN_STATIONS`,
+Reproduce stations, horizons, and split boundaries with `FOG_TRAIN_STATIONS`, `FOG_HELDOUT_STATIONS`,
 `FOG_HORIZONS`, and `FOG_SPLIT_TRAIN_START/END`,
 `FOG_SPLIT_VALIDATION_START/END`, `FOG_SPLIT_TEST_START/END`. Dates use
 `YYYY-MM-DD`; the exact resolved configuration is persisted inside the bundle.
@@ -193,6 +193,7 @@ export CORS_ORIGINS="https://your-frontend.example.com"
   "location": "Kodaikanal",
   "horizon_observations": 1,
   "horizon_hours": 1,
+  "horizon_deprecated_alias": true,
   "horizon_semantics": "Horizon N is the Nth subsequent observation at the same station, not N elapsed wall-clock hours; source observations are irregular.",
   "status": "ok",
   "fog_probability": 0.01,
