@@ -186,7 +186,10 @@ class FogService:
     ) -> dict:
         return {
             "location": station.get("name"),
+            "horizon_observations": int(horizon),
+            # Deprecated compatibility alias; this is an observation step, not wall-clock time.
             "horizon_hours": int(horizon),
+            "horizon_deprecated_alias": True,
             "status": status,
             "fog_probability": None,
             "risk": None,

@@ -126,6 +126,7 @@ def verify_api_key(api_key: str | None = Security(_api_key_header)) -> None:
 class HealthResponse(BaseModel):
     status: str
     model_available: bool
+    dataset_available: bool = True
     weather_provider: str
     stations_loaded: int
     time_utc: str
@@ -151,7 +152,10 @@ class ModelInfoResponse(BaseModel):
 
 class FogPredictionResponse(BaseModel):
     location: str | None = None
+    horizon_observations: int = 1
+    # Deprecated compatibility alias; not elapsed wall-clock hours.
     horizon_hours: int = 1
+    horizon_deprecated_alias: bool = True
     status: str = "ok"
     fog_probability: float | None = None
     risk: str | None = None
@@ -259,9 +263,11 @@ def health():
         bundle = _fog.bundle
     except ModelUnavailableError:
         model_ok = False
+    dataset_available = settings.dataset_path.is_file()
     return {
-        "status": "ok" if model_ok else "degraded",
+        "status": "ok" if model_ok and dataset_available else "degraded",
         "model_available": model_ok,
+        "dataset_available": dataset_available,
         "weather_provider": settings.weather_provider,
         "stations_loaded": len(_station_store.stations),
         "time_utc": datetime.now(timezone.utc).isoformat(),
@@ -390,7 +396,9 @@ def current_weather(
                     "age_text": "12 min ago",
                     "prediction": {
                         "location": "Kodaikanal",
+                        "horizon_observations": 1,
                         "horizon_hours": 1,
+                        "horizon_deprecated_alias": True,
                         "status": "ok",
                         "fog_probability": 0.18,
                         "risk": "LOW",
@@ -437,7 +445,9 @@ def current_weather(
                     "age_text": "12 min ago",
                     "prediction": {
                         "location": "Kodaikanal",
+                        "horizon_observations": 1,
                         "horizon_hours": 1,
+                        "horizon_deprecated_alias": True,
                         "status": "insufficient_history",
                         "fog_probability": None,
                         "risk": None,
@@ -497,7 +507,9 @@ def fog_predict(
         "age_text": age_text(freshness["age_minutes"]),
         "prediction": {
             "location": prediction.get("location"),
+            "horizon_observations": prediction.get("horizon_observations"),
             "horizon_hours": prediction.get("horizon_hours"),
+            "horizon_deprecated_alias": True,
             "status": prediction.get("status"),
             "fog_probability": prediction.get("fog_probability"),
             "risk": prediction.get("risk"),

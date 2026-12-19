@@ -202,9 +202,10 @@ def predict_fog(
     return {
         "location": location,
         "horizon_observations": int(horizon),
-        # Kept temporarily for clients using the older response schema; this is
-        # not elapsed wall-clock time (see horizon_semantics).
+        # Deprecated compatibility alias. This is not elapsed wall-clock time;
+        # use horizon_observations and horizon_semantics instead.
         "horizon_hours": int(horizon),
+        "horizon_deprecated_alias": True,
         "horizon_semantics": model_bundle.get(
             "target_semantics",
             "Horizon N is the Nth subsequent station observation, not N elapsed wall-clock hours.",
