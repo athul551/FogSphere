@@ -1,104 +1,247 @@
-# FogSphere — AI-Powered Localized Fog Prediction
+# FogSphere
 
-FogSphere collects hourly weather observations from the NOAA Global Historical
-Climatology Network hourly dataset (GHCNh), prepares fog labels and lag features,
-trains a leakage-safe multi-horizon fog forecast, and serves localized fog risk
-predictions through a REST API, a Streamlit dashboard, and a React web client.
+FogSphere is a localized fog-risk prediction platform built around NOAA GHCNh station observations, live weather providers, a calibrated machine-learning bundle, and two dashboards.
 
-## Status
+It provides:
 
-The end-to-end pipeline is implemented and verified:
+- Station-aware fog-risk prediction
+- Nearby-station localization with inverse-distance weighting
+- Observation-step horizons of 1, 3, and 6 subsequent station observations
+- Explicit `ok`, `insufficient_history`, and `out_of_distribution` prediction statuses
+- A FastAPI service
+- A Streamlit dashboard
+- A React/Vite frontend with Leaflet
+- What-if weather simulations
+- Historical station analysis and prediction-vs-observation data
+- Docker and Snowflake deployment assets
 
-- **Training** (`training/`): reproducible, leakage-safe chronological splits,
-  class-imbalance handling and calibrated candidate comparison, with adaptive
-  validation-only threshold selection and per-horizon
-  precision/recall/F1/PR-AUC/ROC-AUC + bootstrap confidence intervals, and a
-  single model bundle that saves the model, feature list, thresholds, metrics,
-  and dataset version together.
-- **Prediction** (`prediction/`): horizon forecasts with explicit
-  `ok` / `insufficient_history` / `out_of_distribution` statuses, calibrated
-  confidence, feature freshness, and out-of-distribution withholding.
-- **API** (`api/`): FastAPI service with health, model info/explain,
-  station, live-weather, fog prediction, simulation, and historical endpoints.
-- **Dashboards**: Streamlit (`dashboard/`) and React (`web/`) clients.
-- **Data validation**: missing values, impossible readings, duplicate
-  timestamps, station gaps, and unit assumptions are checked during cleaning.
-- **Tests**: automated tests covering forecasting, training, prediction, model
-  compatibility, and API service behavior.
+> FogSphere is a research and operational-evaluation system, not a replacement for official meteorological or road-safety warnings.
 
-## Quick Start
+## Repository status
 
-All commands below run from the repository root unless noted otherwise.
+The end-to-end pipeline is implemented:
 
-### 1. Install dependencies
+- Reproducible chronological data splitting
+- Station-isolated lag and trend features
+- Validation-only threshold selection
+- Calibrated candidate-model comparison
+- Model, feature, threshold, metric, cleaning, and dataset metadata in one bundle
+- Data cleaning and impossible-reading validation
+- Duplicate timestamp removal and reporting
+- Out-of-distribution prediction withholding
+- Geographic held-out station support
+- Temporal coverage reporting
+- FastAPI, Streamlit, React, Docker, and Snowflake integration
 
-```bash
-uv sync --locked --extra dev      # pinned runtime + development environment
-# or
-python -m pip install -e ".[dev]" # editable install from pyproject.toml
+The latest local verification passed:
+
+- 49 Python tests
+- Python compileall
+- Python Ruff lint
+- Frontend Oxlint
+- Frontend Vite production build
+- FastAPI OpenAPI and health smoke checks
+
+GitHub Actions also has separate CI workflows for Python, frontend, and combined verification.
+
+## Important horizon semantics
+
+FogSphere horizons are **observation steps**, not elapsed wall-clock hours.
+
+For example:
+
+- Horizon `1` means the next subsequent observation at that station.
+- Horizon `3` means the third subsequent observation.
+- Horizon `6` means the sixth subsequent observation.
+
+GHCNh source observations are irregular. Lags and targets count previous or subsequent station observations and do not guarantee fixed hourly intervals.
+
+The API exposes `horizon_observations` as the canonical field. `horizon_hours` is retained only as a deprecated compatibility alias and must not be interpreted as elapsed wall-clock time.
+
+## Architecture
+
+```text
+NOAA GHCNh data
+      |
+      v
+Training data cleaning and label creation
+      |
+      v
+Station-isolated lag/trend feature engineering
+      |
+      v
+Chronological train / validation / test splitting
+      |
+      v
+Candidate model comparison and calibration
+      |
+      v
+Joblib model bundle
+      |
+      v
+FastAPI prediction service
+      +--> Streamlit dashboard
+      +--> React/Vite frontend
 ```
 
-Python 3.11 or newer is required. `pyproject.toml` pins direct dependencies,
-`uv.lock` pins the resolved dependency graph, and model loading refuses a
-scikit-learn version different from the bundle's recorded version. Clone with
-Git LFS enabled so `model/fog_forecast.joblib` is downloaded as a real artifact.
-For optional XGBoost/LightGBM candidate comparisons, install the
-`model-comparison` extra with `uv sync --locked --extra dev --extra model-comparison`.
-After `uv sync`, use `uv run` to execute project commands (or activate `.venv`);
-with the pip install option, run commands from that activated environment.
+## Main components
 
-### 2. Download weather data
+- `api/` — FastAPI application, configuration, weather providers, station lookup, prediction, historical, and simulation services
+- `prediction/` — shared feature preparation, model compatibility, prediction statuses, and risk bands
+- `training/` — cleaning, feature engineering, chronological splitting, model comparison, evaluation, and bundle creation
+- `dashboard/` — Streamlit terminal-style dashboard
+- `web/` — React 19, Vite, and Leaflet frontend
+- `model/` — checked-in Git LFS model bundle
+- `data/` — raw, station, and processed data locations
+- `tests/` — unit and integration tests
+- `snowflake/` — Snowflake Streamlit setup
+- `.github/workflows/` — GitHub Actions CI workflows
+
+## Requirements
+
+- Python 3.11 or newer
+- Node.js 20 or newer for frontend workflows
+- Git LFS for the saved model artifact
+- Internet access for NOAA and wttr.in downloads
+- Optional Docker or Snowflake services for deployment
+
+Python dependencies are defined in `pyproject.toml` and locked by `uv.lock`.
+
+## Installation
+
+### Python environment
 
 ```bash
-uv run python download_selected_stations.py # configured station set (Kerala region)
-uv run python download_ghcnh.py             # discover + download Kerala stations
+uv sync --locked --extra dev
 ```
 
-Raw NOAA GHCNh PSV files land in `data/raw/`. Internet access is required.
+Alternative pip installation:
 
-### 3. Prepare the dataset
+```bash
+python -m pip install -e ".[dev]"
+```
+
+Optional model-comparison dependencies:
+
+```bash
+uv sync --locked --extra dev --extra model-comparison
+```
+
+When using pip, activate the environment before running project commands.
+
+### Frontend environment
+
+```bash
+cd web
+npm ci
+npm run dev
+```
+
+The Vite development server defaults to `http://127.0.0.1:5173` and proxies `/api` to `http://127.0.0.1:8000`.
+
+## Data acquisition
+
+Download selected stations:
+
+```bash
+uv run python download_selected_stations.py
+```
+
+Discover and download Kerala-area stations:
+
+```bash
+uv run python download_ghcnh.py
+```
+
+Raw NOAA GHCNh pipe-separated files are written under `data/raw/`.
+
+Inspect source weather data:
 
 ```bash
 uv run python inspect_weather_data.py
-uv run python create_fog_dataset.py        # writes data/processed/fog_training.csv
 ```
 
-### 4. Train and evaluate
+Create the combined fog-label dataset:
 
 ```bash
-uv run python training/train.py          # trains, selects thresholds, saves bundle
-uv run python training/evaluate.py       # full evaluation report
+uv run python create_fog_dataset.py
 ```
 
-The training run saves `model/fog_forecast.joblib` together with:
+The standard processed training input is `data/processed/weather_dataset.csv`.
 
-- `model_version`: model identifier (e.g. `fog-rf-v3`)
-- `algorithm`: estimator family used
-- `sklearn_version`: exact scikit-learn version required to load the bundle
-- `horizons`: observation-step horizons (currently `[1, 3, 6]`; see limitations)
-- `features`: engineered feature names
-- `models`: per-horizon fitted pipelines
-- `thresholds`: selected decision thresholds per horizon
-- `metrics`: per-horizon test metrics (precision, recall, F1, PR-AUC, ROC-AUC, Brier score, confusion matrix, confidence intervals)
-- `split`: chronological train/validation/test metadata
-- `cleaning_report`: data validation/cleaning summary
-- `dataset_version`: dataset identifier (e.g. `ghcnh-fog-v1`)
-- `training_context`: training feature ranges and station list
+## Training
 
-Reproduce stations, horizons, and split boundaries with `FOG_TRAIN_STATIONS`, `FOG_HELDOUT_STATIONS`,
-`FOG_HORIZONS`, and `FOG_SPLIT_TRAIN_START/END`,
-`FOG_SPLIT_VALIDATION_START/END`, `FOG_SPLIT_TEST_START/END`. Dates use
-`YYYY-MM-DD`; the exact resolved configuration is persisted inside the bundle.
-
-### 5. Run the API
+Train and save the model bundle:
 
 ```bash
-uv run uvicorn api.main:app --reload
+uv run python training/train.py
 ```
 
-Interactive docs: <http://127.0.0.1:8000/docs>
+Run the evaluation report:
 
-### 6. Run the dashboards
+```bash
+uv run python training/evaluate.py
+```
+
+The saved bundle contains:
+
+- Model version and exact scikit-learn version
+- Algorithm and per-horizon models
+- Feature list
+- Per-horizon thresholds
+- Validation and test metrics
+- Confidence intervals
+- Calibration metadata
+- Chronological split metadata
+- Cleaning report
+- Dataset version and SHA-256 fingerprint
+- Training feature ranges and station context
+- Horizon and lag semantics
+- Candidate selection metadata
+
+## Reproducible configuration
+
+Training and split dates can be configured with environment variables:
+
+- `FOG_TRAIN_STATIONS`
+- `FOG_HELDOUT_STATIONS`
+- `FOG_HORIZONS`
+- `FOG_SPLIT_TRAIN_START`
+- `FOG_SPLIT_TRAIN_END`
+- `FOG_SPLIT_VALIDATION_START`
+- `FOG_SPLIT_VALIDATION_END`
+- `FOG_SPLIT_TEST_START`
+- `FOG_SPLIT_TEST_END`
+
+Dates use ISO format:
+
+```text
+YYYY-MM-DD
+```
+
+Example:
+
+```bash
+FOG_TRAIN_STATIONS="INM00043339,INM00043341" \
+FOG_HELDOUT_STATIONS="INM00043335" \
+FOG_HORIZONS="1,3,6" \
+uv run python training/train.py
+```
+
+Held-out station support reserves complete stations for geographic validation. It does not by itself add independent real-world station observations or provider-shift measurements.
+
+## Running the API
+
+```bash
+uv run uvicorn api.main:app --reload --port 8000
+```
+
+Interactive API documentation:
+
+- Swagger UI: `http://127.0.0.1:8000/docs`
+- OpenAPI JSON: `http://127.0.0.1:8000/openapi.json`
+
+## Running dashboards
 
 Streamlit:
 
@@ -106,87 +249,51 @@ Streamlit:
 uv run streamlit run dashboard/app.py
 ```
 
-React (Vite + React):
+React:
 
 ```bash
 cd web
-npm install
-npm run dev       # http://127.0.0.1:5173 (requires the API on port 8000)
-npm run build     # production build into web/dist
-npm run lint      # lint
+npm ci
+npm run dev
 ```
 
-For local development, keep the API (`uv run uvicorn api.main:app --reload`)
-and Vite dev server running in separate terminals. Vite proxies `/api` requests
-to `http://127.0.0.1:8000`.
-
-## Running the Tests
+Production frontend build:
 
 ```bash
-uv run python -m pytest tests -q
-uv run python -m compileall -q api prediction training dashboard tests data
+cd web
+npm run build
+npm run lint
 ```
 
-The suite covers data preparation, training helpers, prediction statuses,
-confidence, out-of-distribution handling, and API service behavior.
-
-## API
-
-### Endpoints
+## API endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/health` | Service + model health |
-| GET | `/api/risk-bands` | Risk bands, advisories, disclaimer |
-| GET | `/api/fog/model` | Model version, horizons, features, thresholds, metrics, split |
-| GET | `/api/fog/explain` | Feature importance |
-| GET | `/api/stations/nearby` | Nearby GHCNh stations |
-| GET | `/api/stations/{station_id}` | Station detail |
-| GET | `/api/weather/current` | Live conditions via wttr.in |
-| GET | `/api/fog/predict` | Fog prediction (GET with body, or POST) |
-| GET | `/api/fog/nearby-stations` | Localized risk around a location |
-| GET | `/api/fog/timeline` | Forecast timeline |
-| POST | `/api/fog/simulate` | Simulate weather overrides |
-| GET | `/api/historical/station/{station_id}` | Historical conditions |
-| GET | `/api/historical/compare` | Station comparison |
-| GET | `/api/historical/stations` | Available historical stations |
-| GET | `/api/historical/prediction-vs-observation` | Prediction vs. observed fog |
+| `GET` | `/api/health` | Service, model, and dataset health |
+| `GET` | `/api/risk-bands` | Risk bands, advisories, and disclaimer |
+| `GET` | `/api/fog/model` | Model metadata and metrics |
+| `GET` | `/api/fog/explain` | Model-level feature importance |
+| `GET` | `/api/stations/nearby` | Nearby GHCNh stations |
+| `GET` | `/api/stations/{station_id}` | Station details |
+| `GET` | `/api/weather/current` | Live provider conditions |
+| `GET` | `/api/fog/predict` | Prediction for one nearest station |
+| `GET` | `/api/fog/nearby-stations` | Multi-station localized risk |
+| `GET` | `/api/fog/timeline` | Provider/projection timeline |
+| `POST` | `/api/fog/simulate` | What-if weather simulation |
+| `GET` | `/api/historical/station/{station_id}` | Station historical analysis |
+| `GET` | `/api/historical/compare` | Historical climatology comparison |
+| `GET` | `/api/historical/stations` | Available historical stations |
+| `GET` | `/api/historical/prediction-vs-observation` | Historical prediction-vs-observation points |
 
-### What-if simulator
+## Prediction response semantics
 
-The dashboard simulator adjusts temperature (°C), relative humidity (%), wind
-speed (m/s), and pressure (hPa), then runs the saved model without changing the
-production model. It uses the nearest station within the selected radius that
-has the historical data required for a prediction.
+Predictions use one of three statuses:
 
-The result shows original and simulated fog probabilities and their difference
-in percentage points. The categorical risk band may remain unchanged when a
-probability shift does not cross a band threshold. If no nearby station has
-sufficient history, or the adjusted conditions are outside the model's supported
-range, the simulator displays an explanatory message instead of a probability.
+- `ok` — a probability was produced from sufficient history and supported conditions
+- `insufficient_history` — required history or live conditions are unavailable
+- `out_of_distribution` — location or physical conditions fall outside supported training ranges
 
-The corresponding endpoint is `POST /api/fog/simulate`; its `overrides` object
-accepts `temperature`, `relative_humidity`, `wind_speed`, and `pressure`.
-
-### Authentication
-
-When `FOG_API_KEY` is set in the environment (or `.env`), prediction endpoints
-require a matching `X-API-Key` header. Health and model-info endpoints remain open
-for liveness checks. Configure before any public deployment:
-
-```bash
-export FOG_API_KEY="your-secret"
-export CORS_ORIGINS="https://your-frontend.example.com"
-```
-
-### Configuration (environment variables)
-
-`FOG_API_KEY`, `CORS_ORIGINS`, `WEATHER_PROVIDER`, `STATION_RADIUS_KM`,
-`MAX_STATIONS`, `MIN_STATIONS`, `WEATHER_CACHE_TTL`, `HISTORICAL_CACHE_TTL`,
-`RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`, `IDW_POWER`,
-`IDW_EPSILON_KM`. See `.env.example`.
-
-### Example prediction response
+Example response:
 
 ```json
 {
@@ -201,48 +308,105 @@ export CORS_ORIGINS="https://your-frontend.example.com"
   "predicted_fog": false,
   "predicted_class": "NO FOG",
   "threshold": 0.0126,
-  "interpretation": "Model-estimated fog probability from historical-condition features",
-  "model_version": "fog-rf-v3",
-  "model_trained_at": "2026-11-03",
-  "sklearn_version": "1.9.0",
-  "data_timestamp": "2026-11-03",
-  "dataset_version": "ghcnh-fog-v1",
   "confidence": 0.99,
-  "station_distance_km": 0.0,
-  "feature_freshness": {
-    "max_lag_observations": 24,
-    "max_lag_hours": 24,
-    "latest_observation_age_hours": 0.5,
-    "status": "fresh"
-  },
   "insufficient_reason": null,
   "ood_reason": null
 }
 ```
 
-Withheld outcomes use explicit statuses instead of weak predictions:
+`horizon_hours` is deprecated and may not correspond to elapsed wall-clock hours. Consumers should use `horizon_observations` and `horizon_semantics`.
 
-- `insufficient_history`: missing features, station history shorter than the
-  longest lag, or missing live conditions. Contains `insufficient_reason`.
-- `out_of_distribution`: location farther than the training radius or physical
-  values outside training ranges. Contains `ood_reason`.
+## Confidence and probability interpretation
 
-### Docker
+`confidence` is the probability of the predicted class:
+
+```text
+max(fog_probability, 1 - fog_probability)
+```
+
+It is not a statistical uncertainty interval.
+
+A predicted probability is a model estimate, not a guaranteed real-world probability. Risk bands and advisories are screening aids and should not replace official warnings.
+
+## What-if simulator
+
+The simulator adjusts:
+
+- Temperature
+- Relative humidity
+- Wind speed
+- Pressure
+- Optionally dew point
+
+It reruns the saved model without changing the production bundle. Missing station history or unsupported conditions return an explanatory withheld result instead of a probability.
+
+## Authentication and CORS
+
+Set `FOG_API_KEY` to require an `X-API-Key` header for prediction endpoints:
 
 ```bash
-docker build -t fogsphere-api .
-docker run -p 8000:8000 --env-file .env fogsphere-api
+export FOG_API_KEY="replace-with-a-secret"
+export CORS_ORIGINS="https://your-frontend.example.com"
 ```
+
+Health and model-information endpoints remain available for liveness checks.
+
+Do not commit real API keys or secrets to source control.
+
+## Runtime configuration
+
+Supported environment variables:
+
+- `FOG_API_KEY`
+- `CORS_ORIGINS`
+- `WEATHER_PROVIDER`
+- `STATION_RADIUS_KM`
+- `MAX_STATIONS`
+- `MIN_STATIONS`
+- `WEATHER_CACHE_TTL`
+- `HISTORICAL_CACHE_TTL`
+- `RATE_LIMIT_REQUESTS`
+- `RATE_LIMIT_WINDOW_SECONDS`
+- `IDW_POWER`
+- `IDW_EPSILON_KM`
+- `OPENWEATHER_API_KEY`
+- `WEATHERAPI_KEY`
+
+Runtime defaults are defined in `api/config.py`.
+
+## Fog label definition
+
+When a `fog` column is not already present, the training loader concatenates GHCNh present-weather fields:
+
+- `pres_wx_MW1` through `MW3`
+- `pres_wx_AU1` through `AU3`
+
+A row is labeled fog only when a standalone `FG` token or colon-qualified `FG:...` token is detected.
+
+This is a code-derived present-weather label, not a visibility-distance threshold. Missing or inconsistent present-weather fields can affect the label.
+
+## Data validation
+
+The cleaning pipeline checks:
+
+- Missing numeric readings
+- Impossible temperature and dew-point readings
+- Relative humidity, wind, pressure, and elevation ranges
+- Dew point above temperature
+- Duplicate station/timestamp rows
+- Invalid timestamps and coordinates
+- Station observation gaps
+- Unit assumptions
+
+Impossible readings are masked rather than silently imputed. Missing values are passed to the fitted model imputer in the normal training and inference pipelines.
+
+Visibility is not used as a model predictor because source units and encodings are not reliably established in this repository.
 
 ## Evaluation
 
-The model reports per-horizon precision, recall, F1, PR-AUC, ROC-AUC, confusion
-matrix, and bootstrap confidence intervals. Thresholds are chosen on validation
-data only; the minority fog class is approximately 2%, so accuracy is not a useful
-metric and precision/recall/F1/PR-AUC are reported instead.
+The latest checked-in model is `fog-rf-v3` with scikit-learn `1.9.0`.
 
-Latest checked-in model (`fog-rf-v3`, scikit-learn 1.9.0), evaluated on
-2024-01-01 through 2026-08-31:
+It was evaluated on 2024-01-01 through 2026-08-31:
 
 | Observation steps ahead | Precision | Recall | F1 (95% bootstrap CI) | PR-AUC | ROC-AUC |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -250,8 +414,7 @@ Latest checked-in model (`fog-rf-v3`, scikit-learn 1.9.0), evaluated on
 | 3 | 0.127 | 0.176 | 0.147 (0.102–0.193) | 0.117 | 0.886 |
 | 6 | 0.217 | 0.059 | 0.093 (0.041–0.139) | 0.117 | 0.852 |
 
-The following are validation PR-AUCs used for candidate comparison; the saved
-model requires calibrated probabilities and selects by PR-AUC, then F1:
+Validation PR-AUC values used for candidate comparison:
 
 | Candidate | 1-step | 3-step | 6-step |
 | --- | ---: | ---: | ---: |
@@ -262,78 +425,139 @@ model requires calibrated probabilities and selects by PR-AUC, then F1:
 | XGBoost (calibrated) | 0.197 | 0.164 | 0.008 |
 | LightGBM (calibrated) | 0.171 | 0.137 | 0.118 |
 
-These scores are for the present station set and observation-step targets, not
-independent evidence of hourly operational forecast performance. The 2021–2023
-validation window is used for model and threshold selection; it is not included
-in the reported holdout test metrics.
-The 6-step test recall/F1 remain weak despite useful ranking (PR-AUC 0.117);
-the validation-to-test shift means the selected threshold misses many fog cases.
+These metrics describe the present station set and observation-step targets. They are not independent evidence of hourly operational forecast performance.
 
-## Data Validation
+The 2021–2023 validation window is used for model and threshold selection. The 2024–2026 holdout test is reported separately.
 
-During cleaning the pipeline checks for missing values, impossible readings
-(including the dew-point-above-temperature cross-check), duplicate timestamps,
-station gaps, and unit assumptions. The cleaning report is saved in the bundle
-under `cleaning_report`.
+## Testing
 
-### Fog label definition
+Run the Python suite:
 
-When the CSV does not already contain a `fog` column, the loader concatenates
-the six GHCNh present-weather fields (`pres_wx_MW1`–`MW3` and `pres_wx_AU1`–`AU3`)
-and labels a row as fog (`1`) only when a field contains the standalone token
-`FG` or the token begins a colon-qualified value such as `FG:...`. Matching is
-case-insensitive and accepts whitespace/semicolon token boundaries. All other
-rows are labeled no fog (`0`). This is a code-derived present-weather label,
-not a visibility threshold; missing code fields cannot produce a dataset.
+```bash
+uv run python -m pytest tests -q
+```
+
+Run Python compilation:
+
+```bash
+uv run python -m compileall -q api prediction training dashboard tests data
+```
+
+Run Python lint:
+
+```bash
+uv run python -m ruff check .
+```
+
+Run frontend verification:
+
+```bash
+cd web
+npm ci
+npm run lint
+npm run build
+```
+
+Run the API smoke checks:
+
+```bash
+uv run python -c "from fastapi.testclient import TestClient; from api.main import app; client = TestClient(app); assert client.get('/openapi.json').status_code == 200; assert client.get('/api/health').json()['model_available']"
+```
+
+## GitHub Actions
+
+The repository includes three workflows:
+
+- `CI` — Ruff, Python tests, compileall, API smoke checks, frontend lint, and frontend build
+- `Python Tests` — Python tests and compileall on Python 3.11 and 3.12
+- `Frontend` — frontend lint and production build on Node.js 20
+
+Workflow files are located in `.github/workflows/`.
+
+## Docker
+
+Build the API image:
+
+```bash
+docker build -t fogsphere-api .
+```
+
+Run with an environment file:
+
+```bash
+docker run -p 8000:8000 --env-file .env fogsphere-api
+```
+
+The Docker image includes a container health check for `/api/health`.
+
+## Snowflake
+
+The Snowflake setup script is in `snowflake/setup.sql`.
+
+Before running it, set the session role variable as described in the script. It creates:
+
+- FogSphere database and schema
+- Warehouse
+- Application stage
+- wttr.in network rule and external access integration
+- Snowflake Streamlit app
+- Relevant role grants
+
+The setup script covers Streamlit deployment. The FastAPI Docker deployment and Snowflake deployment are separate runtime choices.
+
+## Security notes
+
+- Keep `FOG_API_KEY` in environment variables or secret managers.
+- Configure a production CORS allow-list.
+- Deploy behind HTTPS and a reverse proxy.
+- The live wttr.in provider is third-party and unauthenticated at the application layer.
+- Provider timestamps and availability should be treated according to the freshness metadata returned by the API.
+- The model bundle should be loaded from Git LFS or a verified artifact source.
 
 ## Limitations
 
-- The source data has large gaps and visibility encodings whose units are not
-  established by this repository; visibility is excluded from model features.
-- “1/3/6 horizon” targets are the 1st/3rd/6th subsequent station observations,
-  not elapsed wall-clock hours. GHCNh records are irregular (median gap in the
-  checked-in dataset is about 9 hours), so the API includes this horizon
-  semantics explicitly; hourly operational forecasts require denser observations.
-- Probabilities are model estimates, not guaranteed real-world probabilities.
-- `confidence` is the calibrated probability of the predicted class (`max(p, 1-p)`),
-  not an uncertainty interval. Calibration and Brier metrics can still degrade
-  under temporal or station distribution shift.
-- The ~2% fog-class imbalance limits achievable precision; recall is prioritized
-  by the class-weighted training run.
-- Predictions are only valid within the training station radius and condition
-  ranges; out-of-distribution requests are withheld.
+- GHCNh source observations are irregular, so observation-step horizons do not represent fixed elapsed hours.
+- Source visibility units are not established, so visibility is excluded from the model.
+- Live wttr.in conditions are provider estimates and are not guaranteed to match GHCNh station observations.
+- Fog labels come from present-weather codes rather than an independently validated visibility threshold.
+- The minority fog class is approximately 2%, limiting precision and recall.
+- Calibration and Brier performance can degrade with temporal or station distribution shift.
+- Inverse-distance station fusion is a spatial estimator, not a calibrated location-wide probability.
+- The latest metrics are for the present station set and are not independent operational evidence.
+- Predictions outside support ranges are withheld instead of extrapolated.
+- Historical chart points are historical model rescoring and should not be interpreted as a previously issued forecast audit trail.
 
-## Deployment
-
-- API: FastAPI + Uvicorn; Docker image provided; deploy behind a reverse proxy
-  with TLS and an API key before public exposure.
-- Dashboard: Streamlit; deploy to Snowflake per `snowflake/setup.sql`.
-- Web: Vite + React production build in `web/dist`.
-
-CI: GitHub Actions workflows in `.github/workflows/` run Python tests and the
-frontend lint/build on pull requests.
-
-## Project Structure
+## Project structure
 
 ```text
 api/                    FastAPI service
+api/fog.py              Prediction orchestration and localized risk
+api/weather.py          Live weather provider abstraction
+api/stations.py         GHCNh station catalogue and lookup
+api/historical.py       Historical analysis
+
 dashboard/              Streamlit dashboard
-data/raw/               Downloaded NOAA GHCNh PSV files
-data/stations/          NOAA station lists and filtered station metadata
-data/processed/         Combined datasets and data-analysis scripts
-model/                  Saved model bundle (fog-rf-v3; Git LFS)
-prediction/             Prediction, risk, and feature helpers
-snowflake/              Snowflake deployment SQL
+prediction/             Prediction, feature, model compatibility, and risk helpers
+training/               Dataset cleaning, engineering, training, evaluation, and metrics
+
+data/raw/               Downloaded NOAA GHCNh files
+data/stations/          Station catalogues
+data/processed/         Processed datasets
+model/                  Saved Git LFS model bundle
+
+web/src/                React application
+web/public/             Static frontend assets
+
 tests/                  Automated tests
-training/               Dataset prep, training, evaluation, analysis
-web/                    React (Vite) frontend
-create_fog_dataset.py  Generate fog labels and training features
-download_ghcnh.py       Discover and download Kerala-area stations
-download_selected_stations.py
-inspect_weather_data.py
+.github/workflows/      GitHub Actions workflows
+snowflake/              Snowflake setup SQL
+
+Dockerfile              Docker API image
+pyproject.toml          Python dependencies and tool configuration
+uv.lock                 Locked Python dependency graph
+VERIFICATION.md         Verification command record
 ```
 
 ## License
 
-This repository is provided for research and operational evaluation of the
-fog-prediction pipeline.
+This repository is provided for research and operational evaluation of the FogSphere fog-prediction pipeline.
